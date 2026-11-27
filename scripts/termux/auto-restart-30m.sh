@@ -66,10 +66,6 @@ sleep 2
 pkill -9 -f "next start.*3000" 2>/dev/null || true
 pkill -9 -f "next dev.*3000" 2>/dev/null || true
 pkill -9 -f "uvicorn.*8080" 2>/dev/null || true
-if command -v fuser >/dev/null 2>&1; then
-    fuser -k 3000/tcp 2>/dev/null || true
-    fuser -k 8080/tcp 2>/dev/null || true
-fi
 
 # 3. Relaunch services
 if [ -n "${ORDERBOOK_DIR}" ] && [ -d "${ORDERBOOK_DIR}" ]; then

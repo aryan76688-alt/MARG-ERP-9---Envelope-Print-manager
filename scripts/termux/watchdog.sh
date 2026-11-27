@@ -166,29 +166,57 @@ while true; do
         fi
     fi
 
-    # 4. Health Check: Cloudflare Quick Tunnels & Worker Sync
+    # 4. Health Check: Cloudflare Quick Tunnels & Worker Sync (with 429 backoff & grace period)
     check_and_heal_tunnel() {
         local port="$1"
         local name="$2"
         local log_file="${BASE_DIR}/logs/tunnel_${name}.log"
         local pid_file="${BASE_DIR}/pids/tunnel_${name}.pid"
+        local backoff_file="${BASE_DIR}/pids/cf_backoff_${name}"
+        local started_file="${BASE_DIR}/pids/cf_started_${name}"
+        local fail_file="${BASE_DIR}/pids/cf_fail_${name}"
         local worker_name="shreeji-${name}"
+        local now_ts
+        now_ts=$(date +%s)
         local needs_restart=0
+
+        # Respect cooldown if trycloudflare recently rate-limited (prevents endless 429 bans)
+        if [ -f "${backoff_file}" ]; then
+            local retry_after
+            retry_after=$(cat "${backoff_file}" 2>/dev/null || echo 0)
+            if [ "${now_ts}" -lt "${retry_after}" ] 2>/dev/null; then
+                return 0
+            fi
+            rm -f "${backoff_file}"
+        fi
 
         # Check A: Is process running?
         if ! pgrep -f "cloudflared tunnel.*${port}" >/dev/null 2>&1; then
             needs_restart=1
-        # Check B: Did Cloudflare revoke the quick tunnel session?
-        elif tail -n 20 "${log_file}" 2>/dev/null | grep -E -q "Unauthorized: Tunnel not found|control stream error"; then
+        # Check B: Did Cloudflare revoke or fail the quick tunnel session?
+        elif tail -n 20 "${log_file}" 2>/dev/null | grep -E -q "Unauthorized: Tunnel not found|control stream error|failed to request quick Tunnel"; then
             echo "[$(date '+%Y-%m-%d %H:%M:%S')] [HEAL] Cloudflare expired quick tunnel for ${name} (Port ${port})! Reconnecting fresh..." >> "${LOG_FILE}"
             needs_restart=1
-        # Check C: Periodic worker reachability check (every 4 loops ~60s)
+        # Check C: External worker DNS/connectivity check (only if local port is healthy AND outside 60s startup grace)
         elif [ $((loop_count % 4)) -eq 0 ]; then
-            local http_code
-            http_code=$(curl -s -o /dev/null -w "%{http_code}" -m 5 "https://${worker_name}.aryan76688.workers.dev" 2>/dev/null || echo "000")
-            if [ "${http_code}" = "530" ] || [ "${http_code}" = "000" ] || [ "${http_code}" = "502" ]; then
-                echo "[$(date '+%Y-%m-%d %H:%M:%S')] [HEAL] Worker ${worker_name} returned HTTP ${http_code}! Re-establishing tunnel..." >> "${LOG_FILE}"
-                needs_restart=1
+            local started_ts
+            started_ts=$(cat "${started_file}" 2>/dev/null || echo 0)
+            if [ $((now_ts - started_ts)) -ge 60 ] && curl -s -m 2 "http://127.0.0.1:${port}" >/dev/null 2>&1; then
+                local http_code
+                http_code=$(curl -s -o /dev/null -w "%{http_code}" -m 6 -H "User-Agent: Mozilla/5.0" "https://${worker_name}.aryan76688.workers.dev" 2>/dev/null || echo "000")
+                if [ "${http_code}" = "530" ] || [ "${http_code}" = "000" ]; then
+                    local fails
+                    fails=$(cat "${fail_file}" 2>/dev/null || echo 0)
+                    fails=$((fails + 1))
+                    echo "${fails}" > "${fail_file}"
+                    if [ "${fails}" -ge 2 ]; then
+                        echo "[$(date '+%Y-%m-%d %H:%M:%S')] [HEAL] Worker ${worker_name} returned HTTP ${http_code} twice while local port ${port} is UP! Re-establishing tunnel..." >> "${LOG_FILE}"
+                        needs_restart=1
+                        rm -f "${fail_file}"
+                    fi
+                else
+                    rm -f "${fail_file}"
+                fi
             fi
         fi
 
@@ -198,11 +226,15 @@ while true; do
             > "${log_file}"
             nohup cloudflared tunnel --url "http://127.0.0.1:${port}" > "${log_file}" 2>&1 &
             echo $! > "${pid_file}"
+            date +%s > "${started_file}"
             
             local fresh_url=""
-            for i in $(seq 1 20); do
+            for i in $(seq 1 25); do
                 fresh_url=$(grep -o 'https://[-a-zA-Z0-9.]*\.trycloudflare\.com' "${log_file}" 2>/dev/null | tail -n 1)
                 if [ -n "${fresh_url}" ]; then
+                    break
+                fi
+                if grep -q "429 Too Many Requests" "${log_file}" 2>/dev/null; then
                     break
                 fi
                 sleep 1
@@ -210,7 +242,12 @@ while true; do
 
             if [ -n "${fresh_url}" ]; then
                 sync_worker_proxy "${worker_name}" "${fresh_url}"
+                rm -f "${fail_file}" "${backoff_file}"
                 echo "[$(date '+%Y-%m-%d %H:%M:%S')] [HEAL] Cloudflare Worker '${worker_name}' re-linked -> ${fresh_url}" >> "${LOG_FILE}"
+            else
+                pkill -9 -f "cloudflared tunnel.*${port}" 2>/dev/null || true
+                echo $(( $(date +%s) + 180 )) > "${backoff_file}"
+                echo "[$(date '+%Y-%m-%d %H:%M:%S')] [WARN] Quick Tunnel for ${name} (Port ${port}) hit cooldown/error; backing off 180s. Last log: $(tail -n 3 "${log_file}" 2>/dev/null | tr '\n' ' ')" >> "${LOG_FILE}"
             fi
         fi
     }
