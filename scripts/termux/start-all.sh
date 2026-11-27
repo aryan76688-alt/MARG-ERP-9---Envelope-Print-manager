@@ -73,7 +73,6 @@ if [ -d "${ORDERBOOK_DIR}" ]; then
         echo -e "    [*] Starting Order Book on port 3000..."
         cd "${ORDERBOOK_DIR}"
         export PORT=3000
-        export NODE_ENV=production
         export NODE_OPTIONS="--max-old-space-size=2048"
         export ENVELOPE_MANAGER_API_URL="http://127.0.0.1:8080"
         
@@ -84,9 +83,11 @@ if [ -d "${ORDERBOOK_DIR}" ]; then
 
         if [ -f ".next/BUILD_ID" ]; then
             echo -e "    [*] Launching Order Book (Production)..."
+            export NODE_ENV=production
             nohup ${NEXT_BIN} start -H 0.0.0.0 -p 3000 > "${BASE_DIR}/logs/orderbook.log" 2>&1 &
         else
             echo -e "    [*] Launching Order Book (Dynamic Server)..."
+            export NODE_ENV=development
             if [ -d ".next" ] && [ ! -f ".next/BUILD_ID" ]; then
                 rm -rf .next
             fi

@@ -75,7 +75,6 @@ fi
 if [ -n "${ORDERBOOK_DIR}" ] && [ -d "${ORDERBOOK_DIR}" ]; then
     cd "${ORDERBOOK_DIR}"
     export PORT=3000
-    export NODE_ENV=production
     export NODE_OPTIONS="--max-old-space-size=2048"
     export ENVELOPE_MANAGER_API_URL="http://127.0.0.1:8080"
     NEXT_BIN="./node_modules/.bin/next"
@@ -83,8 +82,10 @@ if [ -n "${ORDERBOOK_DIR}" ] && [ -d "${ORDERBOOK_DIR}" ]; then
         NEXT_BIN="npx next"
     fi
     if [ -f ".next/BUILD_ID" ]; then
+        export NODE_ENV=production
         nohup ${NEXT_BIN} start -H 0.0.0.0 -p 3000 >> "${BASE_DIR}/logs/orderbook.log" 2>&1 &
     else
+        export NODE_ENV=development
         if [ -d ".next" ] && [ ! -f ".next/BUILD_ID" ]; then
             rm -rf .next
         fi

@@ -111,8 +111,9 @@ if [ -n "${ORDERBOOK_DIR}" ] && [ -d "${ORDERBOOK_DIR}/.git" ]; then
     fi
 
     echo -e "    [*] Updating node modules and running migrations..."
-    npm install --no-audit --prefer-offline 2>/dev/null || true
-    npm run db:migrate 2>/dev/null || true
+    npm install --no-audit --prefer-offline || npm install --no-audit || true
+    npm install --no-audit --no-save @next/swc-wasm-nodejs@15.2.1 2>/dev/null || true
+    npm run db:migrate || true
 
     # Rebuild if production build exists, or purge broken builds
     if [ -f ".next/BUILD_ID" ]; then

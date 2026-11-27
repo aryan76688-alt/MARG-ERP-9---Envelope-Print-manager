@@ -129,7 +129,6 @@ while true; do
         if [ -d "${ORDERBOOK_DIR}" ]; then
             cd "${ORDERBOOK_DIR}"
             export PORT=3000
-            export NODE_ENV=production
             export NODE_OPTIONS="--max-old-space-size=2048"
             export ENVELOPE_MANAGER_API_URL="http://127.0.0.1:8080"
             NEXT_BIN="./node_modules/.bin/next"
@@ -137,8 +136,10 @@ while true; do
                 NEXT_BIN="npx next"
             fi
             if [ -f ".next/BUILD_ID" ]; then
+                export NODE_ENV=production
                 nohup ${NEXT_BIN} start -H 0.0.0.0 -p 3000 > "${BASE_DIR}/logs/orderbook.log" 2>&1 &
             else
+                export NODE_ENV=development
                 if [ -d ".next" ] && [ ! -f ".next/BUILD_ID" ]; then
                     rm -rf .next
                 fi
@@ -240,15 +241,16 @@ while true; do
                 pkill -f "next" 2>/dev/null || true
                 sleep 2
                 export PORT=3000
-                export NODE_ENV=production
                 export NODE_OPTIONS="--max-old-space-size=2048"
                 NEXT_BIN="./node_modules/.bin/next"
                 if [ ! -x "${NEXT_BIN}" ]; then
                     NEXT_BIN="npx next"
                 fi
                 if [ -f ".next/BUILD_ID" ]; then
+                    export NODE_ENV=production
                     nohup ${NEXT_BIN} start -H 0.0.0.0 -p 3000 > "${BASE_DIR}/logs/orderbook.log" 2>&1 &
                 else
+                    export NODE_ENV=development
                     if [ -d ".next" ] && [ ! -f ".next/BUILD_ID" ]; then
                         rm -rf .next
                     fi
@@ -270,19 +272,30 @@ while true; do
                 git config --global --add safe.directory "*" 2>/dev/null || true
                 git stash 2>/dev/null || true
                 git reset --hard origin/main >> "${LOG_FILE}" 2>&1 || git pull origin main >> "${LOG_FILE}" 2>&1 || true
-                
-                # Graceful restart of envelope backend
-                if [ -f "${BASE_DIR}/pids/envelope.pid" ]; then
-                    kill $(cat "${BASE_DIR}/pids/envelope.pid" 2>/dev/null) 2>/dev/null || true
+
+                # Sync updated Termux scripts
+                if [ -d "${ENVELOPE_DIR}/scripts/termux" ]; then
+                    cp -f "${ENVELOPE_DIR}/scripts/termux/"*.sh "${BASE_DIR}/" 2>/dev/null || true
+                    chmod +x "${BASE_DIR}"/*.sh 2>/dev/null || true
                 fi
-                pkill -f "uvicorn.*main:app" 2>/dev/null || true
-                sleep 2
+
                 PYTHON_BIN="python3"
                 if [ -f "${BASE_DIR}/venv/bin/python" ]; then
                     PYTHON_BIN="${BASE_DIR}/venv/bin/python"
                 elif [ -f "${ENVELOPE_DIR}/venv/bin/python" ]; then
                     PYTHON_BIN="${ENVELOPE_DIR}/venv/bin/python"
                 fi
+                if [ -f "${ENVELOPE_DIR}/backend/requirements.txt" ]; then
+                    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [AUTO-UPDATE] Installing/Updating Python backend packages..." >> "${LOG_FILE}"
+                    "${PYTHON_BIN}" -m pip install --extra-index-url https://termux-user-repository.github.io/pypi/ -r "${ENVELOPE_DIR}/backend/requirements.txt" pypdf --progress-bar on >> "${LOG_FILE}" 2>&1 || true
+                fi
+
+                # Graceful restart of envelope backend
+                if [ -f "${BASE_DIR}/pids/envelope.pid" ]; then
+                    kill $(cat "${BASE_DIR}/pids/envelope.pid" 2>/dev/null) 2>/dev/null || true
+                fi
+                pkill -f "uvicorn.*main:app" 2>/dev/null || true
+                sleep 2
                 export ORDER_BOOK_API_URL="http://127.0.0.1:3000"
                 nohup "${PYTHON_BIN}" -m uvicorn main:app --host 0.0.0.0 --port 8080 --app-dir backend > "${BASE_DIR}/logs/envelope.log" 2>&1 &
                 echo $! > "${BASE_DIR}/pids/envelope.pid"
