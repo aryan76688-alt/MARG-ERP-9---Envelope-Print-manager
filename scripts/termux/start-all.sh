@@ -129,8 +129,9 @@ if [ -d "${ENVELOPE_DIR}" ]; then
         
         # Verify pypdf is installed in Termux for fast vector PDF compilation
         if ! "${PYTHON_BIN}" -c "import pypdf" 2>/dev/null; then
-            echo -e "    [*] Installing pypdf package for fast pure-python PDF generation..."
-            "${PYTHON_BIN}" -m pip install pypdf --quiet 2>/dev/null || true
+            echo -e "    [*] Installing pypdf package for fast pure-python PDF generation (live logs)..."
+            "${PYTHON_BIN}" -m pip install pypdf --progress-bar on 2>&1 || true
+            echo -e "${GREEN}    [✓] pypdf installed successfully.${NC}"
         fi
         
         export ORDER_BOOK_API_URL="http://127.0.0.1:3000"

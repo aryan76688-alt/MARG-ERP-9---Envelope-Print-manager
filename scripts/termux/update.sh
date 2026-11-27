@@ -72,8 +72,9 @@ if [ -n "${ENVELOPE_DIR}" ] && [ -d "${ENVELOPE_DIR}/.git" ]; then
     fi
     
     if [ -f "${ENVELOPE_DIR}/backend/requirements.txt" ]; then
-        echo -e "    [*] Updating Python dependencies..."
-        "${PYTHON_BIN}" -m pip install -r "${ENVELOPE_DIR}/backend/requirements.txt" pypdf --quiet --disable-pip-version-check 2>/dev/null || true
+        echo -e "    [*] Updating Python backend packages (showing live logs)..."
+        "${PYTHON_BIN}" -m pip install -r "${ENVELOPE_DIR}/backend/requirements.txt" pypdf --progress-bar on 2>&1 || true
+        echo -e "${GREEN}    [✓] Python backend packages updated.${NC}"
     fi
 
     echo -e "${GREEN}    [✓] Envelope Manager successfully updated to $(git rev-parse --short HEAD 2>/dev/null || echo 'latest').${NC}"

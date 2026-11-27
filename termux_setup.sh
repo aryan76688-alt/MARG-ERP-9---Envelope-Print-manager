@@ -49,8 +49,8 @@ pkg install -y git nodejs-lts python postgresql libjpeg-turbo freetype clang mak
 pkg install -y cloudflared 2>/dev/null || true
 
 # Pre-compiled C extensions from Termux package manager (avoids compiling C/Rust headers)
-pkg install -y python-pillow python-cryptography python-bcrypt 2>/dev/null || true
-echo -e "${GREEN}[✓] System packages and cloudflared installed successfully.${NC}"
+pkg install -y python-pillow python-cryptography python-bcrypt python-numpy python-pandas cmake ninja 2>/dev/null || true
+echo -e "${GREEN}[✓] System packages, pre-compiled Python binaries and cloudflared installed successfully.${NC}"
 
 # 3. Create Base Directory Structure
 mkdir -p "${BASE_DIR}"
@@ -162,9 +162,9 @@ if [ ! -d "${BASE_DIR}/venv" ]; then
     python3 -m venv "${BASE_DIR}/venv" --system-site-packages
 fi
 
-echo -e "    [*] Installing Python backend packages..."
-"${BASE_DIR}/venv/bin/pip" install --upgrade pip setuptools wheel --quiet
-"${BASE_DIR}/venv/bin/pip" install -r "${ENVELOPE_DIR}/backend/requirements.txt" pypdf
+echo -e "    [*] Installing Python backend packages (live logs enabled)..."
+"${BASE_DIR}/venv/bin/pip" install --upgrade pip setuptools wheel --progress-bar on 2>&1
+"${BASE_DIR}/venv/bin/pip" install -r "${ENVELOPE_DIR}/backend/requirements.txt" pypdf --progress-bar on 2>&1
 echo -e "${GREEN}[✓] MARG Envelope Print Manager ready.${NC}"
 
 # 7. Install Service Control Scripts and Bash Aliases
