@@ -73,7 +73,7 @@ if [ -n "${ENVELOPE_DIR}" ] && [ -d "${ENVELOPE_DIR}/.git" ]; then
     
     if [ -f "${ENVELOPE_DIR}/backend/requirements.txt" ]; then
         echo -e "    [*] Updating Python backend packages (showing live logs)..."
-        "${PYTHON_BIN}" -m pip install -r "${ENVELOPE_DIR}/backend/requirements.txt" pypdf --progress-bar on 2>&1 || true
+        "${PYTHON_BIN}" -m pip install --extra-index-url https://termux-user-repository.github.io/pypi/ -r "${ENVELOPE_DIR}/backend/requirements.txt" pypdf --progress-bar on 2>&1 || true
         echo -e "${GREEN}    [✓] Python backend packages updated.${NC}"
     fi
 

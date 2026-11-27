@@ -164,7 +164,7 @@ fi
 
 echo -e "    [*] Installing Python backend packages (live logs enabled)..."
 "${BASE_DIR}/venv/bin/pip" install --upgrade pip setuptools wheel --progress-bar on 2>&1
-"${BASE_DIR}/venv/bin/pip" install -r "${ENVELOPE_DIR}/backend/requirements.txt" pypdf --progress-bar on 2>&1
+"${BASE_DIR}/venv/bin/pip" install --extra-index-url https://termux-user-repository.github.io/pypi/ -r "${ENVELOPE_DIR}/backend/requirements.txt" pypdf --progress-bar on 2>&1
 echo -e "${GREEN}[✓] MARG Envelope Print Manager ready.${NC}"
 
 # 7. Install Service Control Scripts and Bash Aliases
