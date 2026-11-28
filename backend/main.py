@@ -6544,6 +6544,15 @@ def toggle_auto_update(payload: dict = Body(...)):
             pass
         return {"success": True, "auto_update_enabled": False, "message": "Automatic updates paused. Updates will only happen when manually triggered."}
 
+def _run_detached_system_script(cmd: str, base_dir: str, log_filename: str) -> None:
+    """Launch a detached Termux/system maintenance script with a Termux-safe log path."""
+    import tempfile
+    log_dir = os.path.join(base_dir, "logs") if os.path.isdir(base_dir) else tempfile.gettempdir()
+    os.makedirs(log_dir, exist_ok=True)
+    log_path = os.path.join(log_dir, log_filename)
+    subprocess.Popen(f"nohup {cmd} > {log_path} 2>&1 &", shell=True, start_new_session=True)
+
+
 @app.post("/api/system/server-update")
 def trigger_server_update():
     base_dir = _get_system_base_dir()
@@ -6559,7 +6568,7 @@ def trigger_server_update():
         cmd = f"cd {repo_dir} && git fetch origin main && git reset --hard origin/main"
 
     try:
-        subprocess.Popen(f"nohup {cmd} > /tmp/server_update.log 2>&1 &", shell=True, start_new_session=True)
+        _run_detached_system_script(cmd, base_dir, "server_update.log")
         return {
             "success": True,
             "message": "Server update initiated in background! Pulling latest GitHub code and restarting services.",
@@ -6571,14 +6580,17 @@ def trigger_server_update():
 @app.post("/api/system/server-restart")
 def trigger_server_restart():
     base_dir = _get_system_base_dir()
-    restart_script = os.path.join(base_dir, "restart-all.sh")
-    if os.path.exists(restart_script):
-        cmd = f"bash {restart_script}"
-    else:
-        cmd = "pkill -f 'uvicorn.*main:app'"
+    repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    candidates = [
+        os.path.join(base_dir, "restart-all.sh"),
+        os.path.join(base_dir, "auto-restart-30m.sh"),
+        os.path.join(repo_dir, "scripts", "termux", "auto-restart-30m.sh"),
+    ]
+    script_path = next((p for p in candidates if os.path.exists(p)), None)
+    cmd = f"bash {script_path}" if script_path else "pkill -f 'uvicorn.*main:app'"
 
     try:
-        subprocess.Popen(f"nohup {cmd} > /tmp/server_restart.log 2>&1 &", shell=True, start_new_session=True)
+        _run_detached_system_script(cmd, base_dir, "server_restart.log")
         return {
             "success": True,
             "message": "Server restart initiated. Back online in ~5 seconds.",

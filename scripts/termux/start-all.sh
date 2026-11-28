@@ -67,10 +67,30 @@ if [ ! -d "${ORDERBOOK_DIR}" ]; then
 fi
 
 if [ -d "${ORDERBOOK_DIR}" ]; then
+    OB_PORT_OPEN=0
     if (echo > /dev/tcp/127.0.0.1/3000) 2>/dev/null || curl -s -m 1 http://127.0.0.1:3000 >/dev/null 2>&1; then
-        echo -e "${GREEN}    [✓] Order Book is already active on port 3000.${NC}"
+        OB_PORT_OPEN=1
+    fi
+    OB_HTTP_CODE="000"
+    if [ ${OB_PORT_OPEN} -eq 1 ]; then
+        OB_HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -m 3 http://127.0.0.1:3000/login 2>/dev/null || echo "000")
+    fi
+
+    if [ ${OB_PORT_OPEN} -eq 1 ] && [ "${OB_HTTP_CODE}" != "500" ]; then
+        echo -e "${GREEN}    [✓] Order Book is already active on port 3000 (HTTP ${OB_HTTP_CODE}).${NC}"
     else
-        echo -e "    [*] Starting Order Book on port 3000..."
+        if [ "${OB_HTTP_CODE}" = "500" ]; then
+            echo -e "${YELLOW}    [!] Order Book returned HTTP 500 — cleaning orphaned next-server and restarting...${NC}"
+        else
+            echo -e "    [*] Starting Order Book on port 3000..."
+        fi
+        pkill -9 -f "next-server" 2>/dev/null || true
+        pkill -9 -f "next.*(dev|start)" 2>/dev/null || true
+        pkill -9 -f "node.*next" 2>/dev/null || true
+        if command -v lsof >/dev/null 2>&1; then
+            kill -9 $(lsof -t -i:3000 2>/dev/null) 2>/dev/null || true
+        fi
+        sleep 1
         cd "${ORDERBOOK_DIR}"
         export PORT=3000
         export NODE_OPTIONS="--max-old-space-size=2048"

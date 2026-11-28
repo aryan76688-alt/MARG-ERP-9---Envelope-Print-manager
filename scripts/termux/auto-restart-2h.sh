@@ -27,9 +27,16 @@ fi
 
 sleep 2
 
-# Force kill any stuck leftover node/uvicorn instances on ports 3000 & 8080
-pkill -9 -f "next start.*3000" 2>/dev/null || true
+# Force kill any stuck leftover node/next-server/uvicorn instances on ports 3000 & 8080
+pkill -9 -f "next-server" 2>/dev/null || true
+pkill -9 -f "next.*(dev|start)" 2>/dev/null || true
+pkill -9 -f "node.*next" 2>/dev/null || true
 pkill -9 -f "uvicorn.*8080" 2>/dev/null || true
+if command -v lsof >/dev/null 2>&1; then
+    kill -9 $(lsof -t -i:3000 2>/dev/null) 2>/dev/null || true
+    kill -9 $(lsof -t -i:8080 2>/dev/null) 2>/dev/null || true
+fi
+sleep 1
 
 # 3. Relaunch services
 ORDERBOOK_DIR="${BASE_DIR}/b2b-pharma-app"

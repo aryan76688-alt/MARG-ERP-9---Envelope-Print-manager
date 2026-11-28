@@ -31,7 +31,12 @@ fi
 echo -e "\n${BOLD}[2] Shreeji Order Book (Next.js - Port 3000):${NC}"
 if (echo > /dev/tcp/127.0.0.1/3000) 2>/dev/null || curl -s -m 1 http://127.0.0.1:3000 >/dev/null 2>&1; then
     PID=$(cat "${BASE_DIR}/pids/orderbook.pid" 2>/dev/null || echo "Active")
-    echo -e "    Status:   ${GREEN}🟢 ONLINE / RUNNING${NC} (PID: ${PID})"
+    OB_CODE=$(curl -s -o /dev/null -w "%{http_code}" -m 3 http://127.0.0.1:3000/login 2>/dev/null || echo "000")
+    if [ "${OB_CODE}" = "500" ]; then
+        echo -e "    Status:   ${YELLOW}🟡 DEGRADED / HTTP 500${NC} (PID: ${PID}) — run 'restart' to clear .next cache"
+    else
+        echo -e "    Status:   ${GREEN}🟢 ONLINE / RUNNING${NC} (PID: ${PID}, HTTP ${OB_CODE})"
+    fi
     echo -e "    Local:    ${CYAN}http://localhost:3000${NC}"
 else
     echo -e "    Status:   ${RED}🔴 OFFLINE / STOPPED${NC}"

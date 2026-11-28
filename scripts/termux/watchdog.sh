@@ -124,9 +124,36 @@ while true; do
     fi
 
     # 2. Health Check: Shreeji Order Book (Next.js - Port 3000)
+    OB_NEEDS_RESTART=0
+    OB_FAIL_FILE="${BASE_DIR}/pids/ob_http500_count"
     if ! (echo > /dev/tcp/127.0.0.1/3000) 2>/dev/null && ! curl -s -m 1 http://127.0.0.1:3000 >/dev/null 2>&1; then
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] [HEAL] Order Book (Port 3000) is down! Restarting..." >> "${LOG_FILE}"
+        OB_NEEDS_RESTART=1
+    elif [ $((loop_count % 2)) -eq 0 ]; then
+        OB_HTTP=$(curl -s -o /dev/null -w "%{http_code}" -m 4 http://127.0.0.1:3000/login 2>/dev/null || echo "000")
+        if [ "${OB_HTTP}" = "500" ]; then
+            OB_FAILS=$(cat "${OB_FAIL_FILE}" 2>/dev/null || echo 0)
+            OB_FAILS=$((OB_FAILS + 1))
+            echo "${OB_FAILS}" > "${OB_FAIL_FILE}"
+            if [ "${OB_FAILS}" -ge 2 ]; then
+                echo "[$(date '+%Y-%m-%d %H:%M:%S')] [HEAL] Order Book (Port 3000) returned HTTP 500 twice! Cleaning orphaned next-server & restarting..." >> "${LOG_FILE}"
+                OB_NEEDS_RESTART=1
+                rm -f "${OB_FAIL_FILE}"
+            fi
+        else
+            rm -f "${OB_FAIL_FILE}"
+        fi
+    fi
+
+    if [ ${OB_NEEDS_RESTART} -eq 1 ]; then
         if [ -d "${ORDERBOOK_DIR}" ]; then
+            pkill -9 -f "next-server" 2>/dev/null || true
+            pkill -9 -f "next.*(dev|start)" 2>/dev/null || true
+            pkill -9 -f "node.*next" 2>/dev/null || true
+            if command -v lsof >/dev/null 2>&1; then
+                kill -9 $(lsof -t -i:3000 2>/dev/null) 2>/dev/null || true
+            fi
+            sleep 1
             cd "${ORDERBOOK_DIR}"
             export PORT=3000
             export NODE_OPTIONS="--max-old-space-size=2048"
@@ -275,7 +302,12 @@ while true; do
                 if [ -f "${BASE_DIR}/pids/orderbook.pid" ]; then
                     kill $(cat "${BASE_DIR}/pids/orderbook.pid" 2>/dev/null) 2>/dev/null || true
                 fi
-                pkill -f "next" 2>/dev/null || true
+                pkill -9 -f "next-server" 2>/dev/null || true
+                pkill -9 -f "next.*(dev|start)" 2>/dev/null || true
+                pkill -9 -f "node.*next" 2>/dev/null || true
+                if command -v lsof >/dev/null 2>&1; then
+                    kill -9 $(lsof -t -i:3000 2>/dev/null) 2>/dev/null || true
+                fi
                 sleep 2
                 export PORT=3000
                 export NODE_OPTIONS="--max-old-space-size=2048"
@@ -337,6 +369,13 @@ while true; do
                 nohup "${PYTHON_BIN}" -m uvicorn main:app --host 0.0.0.0 --port 8080 --app-dir backend > "${BASE_DIR}/logs/envelope.log" 2>&1 &
                 echo $! > "${BASE_DIR}/pids/envelope.pid"
                 echo "[$(date '+%Y-%m-%d %H:%M:%S')] [AUTO-UPDATE] Envelope Manager updated and restarted." >> "${LOG_FILE}"
+                # Also reload newly synced watchdog script if present
+                if [ -f "${BASE_DIR}/watchdog.sh" ]; then
+                    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [AUTO-UPDATE] Reloading updated watchdog.sh..." >> "${LOG_FILE}"
+                    nohup bash "${BASE_DIR}/watchdog.sh" >/dev/null 2>&1 &
+                    echo $! > "${BASE_DIR}/pids/watchdog.pid"
+                    exit 0
+                fi
             fi
         fi
     fi

@@ -54,8 +54,12 @@ if [ -f "${BASE_DIR}/pids/orderbook.pid" ]; then
     fi
     rm -f "${BASE_DIR}/pids/orderbook.pid"
 fi
-pkill -f "next.*(dev|start)" 2>/dev/null || true
-pkill -f "node.*next" 2>/dev/null || true
+pkill -9 -f "next-server" 2>/dev/null || true
+pkill -9 -f "next.*(dev|start)" 2>/dev/null || true
+pkill -9 -f "node.*next" 2>/dev/null || true
+if command -v lsof >/dev/null 2>&1; then
+    kill -9 $(lsof -t -i:3000 2>/dev/null) 2>/dev/null || true
+fi
 echo -e "${GREEN}    [✓] Order Book stopped.${NC}"
 
 # 4. Stop PostgreSQL Database
