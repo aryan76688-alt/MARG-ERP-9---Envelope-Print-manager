@@ -102,16 +102,24 @@ export const Dashboard: React.FC<DashboardProps> = ({ onNavigate }) => {
     loadData(filterPeriod);
   }, [filterPeriod]);
 
-  // Real-time Auto-Sync across all user sessions every 15s
+  // Real-time Auto-Sync across all user sessions (pauses when tab is hidden)
   useEffect(() => {
+    let refreshMs = 20000;
+    try {
+      const secs = Number(localStorage.getItem('perf_dashboard_refresh_seconds') || 20);
+      if (Number.isFinite(secs) && secs >= 10 && secs <= 300) {
+        refreshMs = secs * 1000;
+      }
+    } catch {}
     const interval = setInterval(async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       try {
         const res = await fetchDashboard(filterPeriod);
         setData(res);
       } catch (err) {
         console.warn('Dashboard auto-sync notice:', err);
       }
-    }, 15000);
+    }, refreshMs);
     return () => clearInterval(interval);
   }, [filterPeriod]);
 

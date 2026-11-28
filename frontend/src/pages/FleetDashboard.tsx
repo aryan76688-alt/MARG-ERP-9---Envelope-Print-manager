@@ -166,8 +166,11 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({ onNavigate }) =>
 
   useEffect(() => {
     loadAllData();
-    // Auto-refresh telemetry every 10 seconds
-    const interval = setInterval(loadAllData, 10000);
+    // Auto-refresh telemetry every 10 seconds (pauses when tab hidden)
+    const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      loadAllData();
+    }, 10000);
     return () => clearInterval(interval);
   }, []);
 

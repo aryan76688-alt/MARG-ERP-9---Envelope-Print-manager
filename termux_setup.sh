@@ -169,15 +169,8 @@ echo -e "${GREEN}[✓] MARG Envelope Print Manager ready.${NC}"
 
 # 7. Install Service Control Scripts and Bash Aliases
 echo -e "\n${BLUE}[5/6] Installing Control Scripts and Shortcut Aliases...${NC}"
-cp -f "${ENVELOPE_DIR}/scripts/termux/start-all.sh" "${BASE_DIR}/start-all.sh"
-cp -f "${ENVELOPE_DIR}/scripts/termux/stop-all.sh" "${BASE_DIR}/stop-all.sh"
-cp -f "${ENVELOPE_DIR}/scripts/termux/status.sh" "${BASE_DIR}/status.sh"
-cp -f "${ENVELOPE_DIR}/scripts/termux/update.sh" "${BASE_DIR}/update.sh"
-cp -f "${ENVELOPE_DIR}/scripts/termux/auto-restart-30m.sh" "${BASE_DIR}/auto-restart-30m.sh" 2>/dev/null || true
-cp -f "${ENVELOPE_DIR}/scripts/termux/auto-restart-2h.sh" "${BASE_DIR}/auto-restart-2h.sh" 2>/dev/null || true
-if [ -f "${ENVELOPE_DIR}/scripts/termux/watchdog.sh" ]; then
-    cp -f "${ENVELOPE_DIR}/scripts/termux/watchdog.sh" "${BASE_DIR}/watchdog.sh"
-elif [ -f "${ORDERBOOK_DIR}/scripts/termux/watchdog.sh" ]; then
+cp -f "${ENVELOPE_DIR}/scripts/termux/"*.sh "${BASE_DIR}/" 2>/dev/null || true
+if [ ! -f "${BASE_DIR}/watchdog.sh" ] && [ -f "${ORDERBOOK_DIR}/scripts/termux/watchdog.sh" ]; then
     cp -f "${ORDERBOOK_DIR}/scripts/termux/watchdog.sh" "${BASE_DIR}/watchdog.sh"
 fi
 chmod +x "${BASE_DIR}"/*.sh

@@ -81,7 +81,20 @@ export interface AppSettings {
   iv_volumes_json?: string;
   google_sheets_api_key?: string;
   google_sheet_id?: string;
+  google_sheet_sync_interval_minutes?: number;
   google_oauth_client_id?: string;
+  server_auto_update_enabled?: boolean;
+  server_update_interval_minutes?: number;
+  server_update_branch?: string;
+  server_zero_downtime_update?: boolean;
+  server_skip_unchanged_deps?: boolean;
+  server_recycle_mode?: string;
+  server_recycle_memory_mb?: number;
+  server_recycle_time?: string;
+  server_tunnel_mode?: string;
+  server_emergency_poll_seconds?: number;
+  server_dashboard_refresh_seconds?: number;
+  server_log_max_mb?: number;
 }
 
 export interface RouteBatchUpdateItem {

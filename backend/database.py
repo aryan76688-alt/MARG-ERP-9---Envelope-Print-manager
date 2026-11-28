@@ -1,6 +1,6 @@
 import os
 import datetime
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.orm import sessionmaker, Session
 from models import (
     Base, Party, SenderSettings, AppSettings, PrintJob, PrintCase, User, Item,
@@ -9,7 +9,7 @@ from models import (
 )
 import barcode_generator
 
-RAW_DATABASE_URL = os.environ.get("DATABASE_URL")
+RAW_DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip()
 if RAW_DATABASE_URL:
     if RAW_DATABASE_URL.startswith("postgres://"):
         DATABASE_URL = RAW_DATABASE_URL.replace("postgres://", "postgresql+psycopg2://", 1)
@@ -17,7 +17,7 @@ if RAW_DATABASE_URL:
         DATABASE_URL = RAW_DATABASE_URL.replace("postgresql://", "postgresql+psycopg2://", 1)
     else:
         DATABASE_URL = RAW_DATABASE_URL
-    is_sqlite = False
+    is_sqlite = DATABASE_URL.startswith("sqlite:")
 else:
     DB_PATH = os.path.join(os.path.dirname(__file__), "envelope_manager.db")
     DATABASE_URL = f"sqlite:///{DB_PATH}"
@@ -26,8 +26,22 @@ else:
 if is_sqlite:
     engine = create_engine(
         DATABASE_URL, 
-        connect_args={"check_same_thread": False}
+        connect_args={"check_same_thread": False, "timeout": 15}
     )
+
+    @event.listens_for(engine, "connect")
+    def _configure_sqlite_pragma(dbapi_connection, connection_record):
+        """Enable WAL mode and low-latency SQLite settings for concurrent mobile/server reads & writes."""
+        try:
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA journal_mode=WAL;")
+            cursor.execute("PRAGMA synchronous=NORMAL;")
+            cursor.execute("PRAGMA busy_timeout=5000;")
+            cursor.execute("PRAGMA temp_store=MEMORY;")
+            cursor.execute("PRAGMA cache_size=-32000;")
+            cursor.close()
+        except Exception as pragma_err:
+            print(f"SQLite PRAGMA notice: {pragma_err}")
 else:
     engine = create_engine(
         DATABASE_URL,
@@ -152,6 +166,18 @@ def init_db():
             ("gdrive_api_key", "TEXT", "''"),
             ("gdrive_backup_folder", "TEXT", "'MARG_Backups'"),
             ("gdrive_notify_email", "TEXT", "''"),
+            ("server_auto_update_enabled", "BOOLEAN", "1"),
+            ("server_update_interval_minutes", "INTEGER", "2"),
+            ("server_update_branch", "TEXT", "'main'"),
+            ("server_zero_downtime_update", "BOOLEAN", "1"),
+            ("server_skip_unchanged_deps", "BOOLEAN", "1"),
+            ("server_recycle_mode", "TEXT", "'memory_or_daily'"),
+            ("server_recycle_memory_mb", "INTEGER", "450"),
+            ("server_recycle_time", "TEXT", "'03:00'"),
+            ("server_tunnel_mode", "TEXT", "'auto'"),
+            ("server_emergency_poll_seconds", "INTEGER", "8"),
+            ("server_dashboard_refresh_seconds", "INTEGER", "20"),
+            ("server_log_max_mb", "INTEGER", "5"),
         ])
 
         ensure_columns("print_jobs", [

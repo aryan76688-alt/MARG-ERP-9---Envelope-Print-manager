@@ -1,32 +1,40 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, Suspense, lazy } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MainLayout } from './layouts/MainLayout';
 import { Dashboard } from './pages/Dashboard';
-import { Parties } from './pages/Parties';
-import { ImportExcel } from './pages/ImportExcel';
-import { PrintEnvelope } from './pages/PrintEnvelope';
-import { DispatchSummary } from './pages/DispatchSummary';
-import { PrintHistory } from './pages/PrintHistory';
-import { Settings } from './pages/Settings';
-import { Users } from './pages/Users';
-import { DriverMode } from './pages/DriverMode';
 import { Login } from './pages/Login';
 import { Party } from './types';
 import { getAuthToken } from './api/client';
 import { MobileApkLayout } from './mobile/MobileApkLayout';
 import { MobileHome } from './mobile/MobileHome';
-import { MobilePrint } from './mobile/MobilePrint';
-import { MobileParties } from './mobile/MobileParties';
-import { AllPartiesMap } from './pages/AllPartiesMap';
-import { StorageManager } from './pages/StorageManager';
-import { EmergencyCallModal } from './components/EmergencyCallModal';
-import { ReceiverAutoConnectModal } from './components/ReceiverAutoConnectModal';
 import { useEmergencyReceiver } from './hooks/useEmergencyReceiver';
-import { NoteCalculator } from './components/NoteCalculator';
-import { DeviceControls } from './pages/DeviceControls';
-import { NearestParties } from './pages/NearestParties';
-import { RouteOptimizer } from './pages/RouteOptimizer';
-import { FleetDashboard } from './pages/FleetDashboard';
+
+const Parties = lazy(() => import('./pages/Parties').then(m => ({ default: m.Parties })));
+const ImportExcel = lazy(() => import('./pages/ImportExcel').then(m => ({ default: m.ImportExcel })));
+const PrintEnvelope = lazy(() => import('./pages/PrintEnvelope').then(m => ({ default: m.PrintEnvelope })));
+const DispatchSummary = lazy(() => import('./pages/DispatchSummary').then(m => ({ default: m.DispatchSummary })));
+const PrintHistory = lazy(() => import('./pages/PrintHistory').then(m => ({ default: m.PrintHistory })));
+const Settings = lazy(() => import('./pages/Settings').then(m => ({ default: m.Settings })));
+const Users = lazy(() => import('./pages/Users').then(m => ({ default: m.Users })));
+const DriverMode = lazy(() => import('./pages/DriverMode').then(m => ({ default: m.DriverMode })));
+const MobilePrint = lazy(() => import('./mobile/MobilePrint').then(m => ({ default: m.MobilePrint })));
+const MobileParties = lazy(() => import('./mobile/MobileParties').then(m => ({ default: m.MobileParties })));
+const AllPartiesMap = lazy(() => import('./pages/AllPartiesMap').then(m => ({ default: m.AllPartiesMap })));
+const StorageManager = lazy(() => import('./pages/StorageManager').then(m => ({ default: m.StorageManager })));
+const DeviceControls = lazy(() => import('./pages/DeviceControls').then(m => ({ default: m.DeviceControls })));
+const NearestParties = lazy(() => import('./pages/NearestParties').then(m => ({ default: m.NearestParties })));
+const RouteOptimizer = lazy(() => import('./pages/RouteOptimizer').then(m => ({ default: m.RouteOptimizer })));
+const FleetDashboard = lazy(() => import('./pages/FleetDashboard').then(m => ({ default: m.FleetDashboard })));
+const EmergencyCallModal = lazy(() => import('./components/EmergencyCallModal').then(m => ({ default: m.EmergencyCallModal })));
+const ReceiverAutoConnectModal = lazy(() => import('./components/ReceiverAutoConnectModal').then(m => ({ default: m.ReceiverAutoConnectModal })));
+const NoteCalculator = lazy(() => import('./components/NoteCalculator').then(m => ({ default: m.NoteCalculator })));
+
+const RouteFallback = () => (
+  <div className="flex items-center justify-center py-16 text-xs font-bold text-slate-500">
+    <div className="w-5 h-5 border-2 border-blue-600 border-t-transparent rounded-full animate-spin mr-2.5" />
+    <span>Loading screen...</span>
+  </div>
+);
 
 const queryClient = new QueryClient();
 
@@ -240,6 +248,7 @@ export const App: React.FC = () => {
           onLogout={handleLogout}
           onOpenEmergencyCall={() => setEmergencyCallerOpen(true)}
         >
+          <Suspense fallback={<RouteFallback />}>
           {currentTab === 'dashboard' && <MobileHome onNavigate={navigateToTab} />}
           {currentTab === 'print' && (
             <MobilePrint
@@ -283,6 +292,7 @@ export const App: React.FC = () => {
           {currentTab === 'devices' && <DeviceControls onNavigate={navigateToTab} />}
           {currentTab === 'calculator' && <div className="p-4"><NoteCalculator /></div>}
           {currentTab === 'users' && <Users />}
+          </Suspense>
         </MobileApkLayout>
       ) : (
         <MainLayout 
@@ -293,6 +303,7 @@ export const App: React.FC = () => {
           onLogout={handleLogout}
           onOpenEmergencyCall={() => setEmergencyCallerOpen(true)}
         >
+          <Suspense fallback={<RouteFallback />}>
           {currentTab === 'dashboard' && <Dashboard onNavigate={navigateToTab} />}
           {currentTab === 'parties' && (
             <Parties onNavigate={navigateToTab} initialAddModal={openAddPartyModal} />
@@ -333,10 +344,12 @@ export const App: React.FC = () => {
           {currentTab === 'devices' && <DeviceControls onNavigate={navigateToTab} />}
           {currentTab === 'users' && <Users />}
           {currentTab === 'settings' && <Settings />}
+          </Suspense>
         </MainLayout>
       )}
 
       {/* Receiver Direct Emergency Auto-Connect Modal (Zero Button Accept Barrier) */}
+      <Suspense fallback={null}>
       {isReceivingCall && incomingCall && (
         <ReceiverAutoConnectModal call={incomingCall} onClose={dismissCall} />
       )}
@@ -349,6 +362,7 @@ export const App: React.FC = () => {
           isCaller={true}
         />
       )}
+      </Suspense>
     </QueryClientProvider>
   );
 };

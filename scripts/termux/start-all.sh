@@ -4,30 +4,35 @@
 # Starts: 1. PostgreSQL Database (Port 5432)
 #         2. Shreeji Order Book (Next.js - Port 3000)
 #         3. MARG Envelope Print Manager (FastAPI - Port 8080)
-#         4. Cloudflare Worker Edge Proxy (100% Free Permanent Public Domains)
+#         4. Cloudflare Tunnel (Named Tunnel OR Free Quick Tunnel + Worker Proxy)
 #         5. 24/7 Watchdog Auto-Healer & Live Code Auto-Updater
 # ==============================================================================
 
-# Terminal Colors
 GREEN='\033[0;32m'
 BLUE='\033[0;34m'
 CYAN='\033[0;36m'
 YELLOW='\033[1;33m'
 RED='\033[0;31m'
 BOLD='\033[1m'
-NC='\033[0m' # No Color
+NC='\033[0m'
 
-PREFIX_DIR="${PREFIX:-/data/data/com.termux/files/usr}"
 BASE_DIR="${HOME}/shreeji"
-PG_DATA="${PREFIX_DIR}/var/lib/postgresql"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
+mkdir -p "${BASE_DIR}/logs" "${BASE_DIR}/pids"
 
-# Cloudflare Configuration for Free Permanent Subdomains:
-# 1. https://shreeji-envelope.aryan76688.workers.dev -> Envelope Manager (Port 8080)
-# 2. https://shreeji-order.aryan76688.workers.dev    -> Order Book (Port 3000)
+if [ -f "${BASE_DIR}/common.sh" ]; then
+    # shellcheck disable=SC1091
+    source "${BASE_DIR}/common.sh"
+elif [ -f "${SCRIPT_DIR}/common.sh" ]; then
+    # shellcheck disable=SC1091
+    source "${SCRIPT_DIR}/common.sh"
+fi
+
+load_server_config
 CF_ACCOUNT_ID="da2ddb95fbea2434c8ac0a1a65b7f721"
-CF_API_TOKEN="${CF_API_TOKEN:-$(echo 'Y2ZhdF9kM0dPQWJ3V0t5bW9lSWsxWDFTdlVNVHM0UVB1ckFkV1A1RGdmanBVNmQzYTY4NmI=' | base64 -d 2>/dev/null)}"
+CF_API_TOKEN="$(resolve_cf_api_token)"
 
-clear
+if [ -t 1 ]; then clear; fi
 echo -e "${CYAN}${BOLD}==============================================================================${NC}"
 echo -e "${CYAN}${BOLD}     SHREEJI HEALTHCARE - 24/7 SERVER & CLOUDFLARE LAUNCHER                   ${NC}"
 echo -e "${CYAN}${BOLD}==============================================================================${NC}"
@@ -37,9 +42,6 @@ if command -v termux-wake-lock >/dev/null 2>&1; then
     termux-wake-lock
     echo -e "${GREEN}[*] Android Wake-Lock acquired (Server will stay alive 24/7).${NC}"
 fi
-
-mkdir -p "${BASE_DIR}/logs"
-mkdir -p "${BASE_DIR}/pids"
 
 # 2. Start PostgreSQL Database
 echo -e "\n${BLUE}[1/5] Checking PostgreSQL Database...${NC}"
@@ -59,16 +61,11 @@ fi
 
 # 3. Start Shreeji Healthcare Order Book (Next.js - Port 3000)
 echo -e "\n${BLUE}[2/5] Checking Shreeji Order Book (B2B)...${NC}"
-ORDERBOOK_DIR="${BASE_DIR}/b2b-pharma-app"
-if [ ! -d "${ORDERBOOK_DIR}" ]; then
-    if [ -d "${BASE_DIR}/B2B" ]; then
-        ORDERBOOK_DIR="${BASE_DIR}/B2B"
-    fi
-fi
+ORDERBOOK_DIR=$(resolve_orderbook_dir)
 
-if [ -d "${ORDERBOOK_DIR}" ]; then
+if [ -n "${ORDERBOOK_DIR}" ] && [ -d "${ORDERBOOK_DIR}" ]; then
     OB_PORT_OPEN=0
-    if (echo > /dev/tcp/127.0.0.1/3000) 2>/dev/null || curl -s -m 1 http://127.0.0.1:3000 >/dev/null 2>&1; then
+    if is_port_alive 3000; then
         OB_PORT_OPEN=1
     fi
     OB_HTTP_CODE="000"
@@ -85,87 +82,41 @@ if [ -d "${ORDERBOOK_DIR}" ]; then
             echo -e "    [*] Starting Order Book on port 3000..."
         fi
         pkill -9 -f "next-server" 2>/dev/null || true
-        pkill -9 -f "next.*(dev|start)" 2>/dev/null || true
-        pkill -9 -f "node.*next" 2>/dev/null || true
-        if command -v lsof >/dev/null 2>&1; then
-            kill -9 $(lsof -t -i:3000 2>/dev/null) 2>/dev/null || true
-        fi
-        sleep 1
-        cd "${ORDERBOOK_DIR}"
-        export PORT=3000
-        export NODE_OPTIONS="--max-old-space-size=2048"
-        export ENVELOPE_MANAGER_API_URL="http://127.0.0.1:8080"
-        
-        NEXT_BIN="./node_modules/.bin/next"
-        if [ ! -x "${NEXT_BIN}" ]; then
-            NEXT_BIN="npx next"
-        fi
-
-        if [ -f ".next/BUILD_ID" ]; then
-            echo -e "    [*] Launching Order Book (Production)..."
-            export NODE_ENV=production
-            nohup ${NEXT_BIN} start -H 0.0.0.0 -p 3000 > "${BASE_DIR}/logs/orderbook.log" 2>&1 &
-        else
-            echo -e "    [*] Launching Order Book (Dynamic Server)..."
-            export NODE_ENV=development
-            if [ -d ".next" ] && [ ! -f ".next/BUILD_ID" ]; then
-                rm -rf .next
-            fi
-            nohup ${NEXT_BIN} dev -H 0.0.0.0 -p 3000 > "${BASE_DIR}/logs/orderbook.log" 2>&1 &
-        fi
-        echo $! > "${BASE_DIR}/pids/orderbook.pid"
+        graceful_stop_service "${BASE_DIR}/pids/orderbook.pid" "next.*(dev|start)|node.*next" "3000"
+        launch_orderbook_server "${ORDERBOOK_DIR}" "${BASE_DIR}/logs/orderbook.log"
         sleep 3
-        if (echo > /dev/tcp/127.0.0.1/3000) 2>/dev/null || curl -s -m 1 http://127.0.0.1:3000 >/dev/null 2>&1; then
+        if is_port_alive 3000; then
             echo -e "${GREEN}    [✓] Order Book server active on port 3000.${NC}"
         else
             echo -e "${YELLOW}    [*] Order Book is initializing in background (Check: tail -n 20 ${BASE_DIR}/logs/orderbook.log)${NC}"
         fi
     fi
 else
-    echo -e "${RED}    [X] Order Book directory not found at ${ORDERBOOK_DIR}.${NC}"
+    echo -e "${RED}    [X] Order Book directory not found.${NC}"
 fi
 
 # 4. Start MARG Envelope Print Manager (FastAPI - Port 8080)
 echo -e "\n${BLUE}[3/5] Checking MARG ERP Envelope Print Manager...${NC}"
-ENVELOPE_DIR="${BASE_DIR}/MARG-Envelope-Manager"
-if [ ! -d "${ENVELOPE_DIR}" ]; then
-    if [ -d "${BASE_DIR}/ENVELOPE" ]; then
-        ENVELOPE_DIR="${BASE_DIR}/ENVELOPE"
-    fi
-fi
+ENVELOPE_DIR=$(resolve_envelope_dir)
 
-if [ -d "${ENVELOPE_DIR}" ]; then
-    if (echo > /dev/tcp/127.0.0.1/8080) 2>/dev/null || curl -s -m 1 http://127.0.0.1:8080 >/dev/null 2>&1; then
+if [ -n "${ENVELOPE_DIR}" ] && [ -d "${ENVELOPE_DIR}" ]; then
+    if is_port_alive 8080; then
         echo -e "${GREEN}    [✓] Envelope Print Manager is already active on port 8080.${NC}"
     else
         echo -e "    [*] Starting Envelope Print Manager on port 8080..."
-        cd "${ENVELOPE_DIR}"
-        
-        PYTHON_BIN="python3"
-        if [ -f "${BASE_DIR}/venv/bin/python" ]; then
-            PYTHON_BIN="${BASE_DIR}/venv/bin/python"
-        elif [ -f "${ENVELOPE_DIR}/venv/bin/python" ]; then
-            PYTHON_BIN="${ENVELOPE_DIR}/venv/bin/python"
-        fi
-        
-        # Verify pypdf is installed in Termux for fast vector PDF compilation
+        PYTHON_BIN=$(resolve_python_bin "${ENVELOPE_DIR}")
         if ! "${PYTHON_BIN}" -c "import pypdf" 2>/dev/null; then
-            echo -e "    [*] Installing pypdf package for fast pure-python PDF generation (live logs)..."
+            echo -e "    [*] Installing pypdf package for fast pure-python PDF generation..."
             "${PYTHON_BIN}" -m pip install pypdf --progress-bar on 2>&1 || true
-            echo -e "${GREEN}    [✓] pypdf installed successfully.${NC}"
         fi
-        
-        export ORDER_BOOK_API_URL="http://127.0.0.1:3000"
-        nohup "${PYTHON_BIN}" -m uvicorn main:app --host 0.0.0.0 --port 8080 --app-dir backend > "${BASE_DIR}/logs/envelope.log" 2>&1 &
-        echo $! > "${BASE_DIR}/pids/envelope.pid"
+        launch_envelope_server "${ENVELOPE_DIR}" "${BASE_DIR}/logs/envelope.log"
         sleep 2
-        echo -e "${GREEN}    [✓] Envelope Print Manager launched (Port 8080).${NC}"
+        echo -e "${GREEN}    [✓] Envelope Print Manager launched (Port 8080, tuned concurrency).${NC}"
     fi
 else
-    echo -e "${RED}    [X] Envelope Manager directory not found at ${ENVELOPE_DIR}.${NC}"
+    echo -e "${RED}    [X] Envelope Manager directory not found.${NC}"
 fi
 
-# Function to update Cloudflare Worker
 sync_worker_proxy() {
     local worker_name="$1"
     local target_url="$2"
@@ -173,7 +124,7 @@ sync_worker_proxy() {
         echo -e "    ${YELLOW}[!] Warning: Tunnel URL for ${worker_name} is empty. Cloudflare Worker not updated.${NC}"
         return 1
     fi
-    
+
     local script_payload="addEventListener('fetch', event => { event.respondWith(handleRequest(event.request)); });
 const TARGET_BASE = \"${target_url}\";
 async function handleRequest(request) {
@@ -219,61 +170,68 @@ async function handleRequest(request) {
     fi
 }
 
-# 5. Connect Permanent Cloudflare Workers & Public Tunnels
+# 5. Connect Cloudflare Tunnel (Named Tunnel preferred when configured, else Quick Tunnel)
 if command -v cloudflared >/dev/null 2>&1; then
     echo -e "\n${BLUE}[4/5] Syncing Permanent Free Cloudflare Domains...${NC}"
-    
-    # Check if tunnels need starting or refreshing
-    if ! pgrep -f "cloudflared tunnel.*3000" >/dev/null 2>&1 || tail -n 15 "${BASE_DIR}/logs/tunnel_order.log" 2>/dev/null | grep -E -q "Unauthorized: Tunnel not found|control stream error|failed to request quick Tunnel"; then
-        pkill -9 -f "cloudflared tunnel.*3000" 2>/dev/null || true
-        > "${BASE_DIR}/logs/tunnel_order.log"
-        nohup cloudflared tunnel --url http://127.0.0.1:3000 > "${BASE_DIR}/logs/tunnel_order.log" 2>&1 &
-        echo $! > "${BASE_DIR}/pids/tunnel_order.pid"
-        date +%s > "${BASE_DIR}/pids/cf_started_order"
+    CF_TUNNEL_TOKEN_VAL=$(resolve_cf_tunnel_token "${ENVELOPE_DIR}")
+
+    if [ "${SERVER_TUNNEL_MODE:-auto}" != "quick_tunnel" ] && [ -n "${CF_TUNNEL_TOKEN_VAL}" ]; then
+        if ! pgrep -f "cloudflared tunnel.*run" >/dev/null 2>&1; then
+            pkill -9 -f "cloudflared tunnel" 2>/dev/null || true
+            sleep 1
+            > "${BASE_DIR}/logs/tunnel_named.log"
+            nohup cloudflared tunnel --no-autoupdate --protocol http2 run --token "${CF_TUNNEL_TOKEN_VAL}" > "${BASE_DIR}/logs/tunnel_named.log" 2>&1 &
+            echo $! > "${BASE_DIR}/pids/tunnel_named.pid"
+        fi
+        echo -e "${GREEN}    [✓] Named Cloudflare Tunnel active (Zero 429 limits, HTTP/2 keep-alive)!${NC}"
+    else
+        if ! pgrep -f "cloudflared tunnel.*3000" >/dev/null 2>&1 || tail -n 15 "${BASE_DIR}/logs/tunnel_order.log" 2>/dev/null | grep -E -q "Unauthorized: Tunnel not found|control stream error|failed to request quick Tunnel"; then
+            pkill -9 -f "cloudflared tunnel.*3000" 2>/dev/null || true
+            > "${BASE_DIR}/logs/tunnel_order.log"
+            nohup cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:3000 > "${BASE_DIR}/logs/tunnel_order.log" 2>&1 &
+            echo $! > "${BASE_DIR}/pids/tunnel_order.pid"
+            date +%s > "${BASE_DIR}/pids/cf_started_order"
+        fi
+        if ! pgrep -f "cloudflared tunnel.*8080" >/dev/null 2>&1 || tail -n 15 "${BASE_DIR}/logs/tunnel_envelope.log" 2>/dev/null | grep -E -q "Unauthorized: Tunnel not found|control stream error|failed to request quick Tunnel"; then
+            pkill -9 -f "cloudflared tunnel.*8080" 2>/dev/null || true
+            > "${BASE_DIR}/logs/tunnel_envelope.log"
+            nohup cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:8080 > "${BASE_DIR}/logs/tunnel_envelope.log" 2>&1 &
+            echo $! > "${BASE_DIR}/pids/tunnel_envelope.pid"
+            date +%s > "${BASE_DIR}/pids/cf_started_envelope"
+        fi
+
+        echo -e "    [*] Waiting for Cloudflare Quick Tunnels to register (up to 25s)..."
+        ORDER_URL=""
+        ENVELOPE_URL=""
+        for i in $(seq 1 25); do
+            if [ -z "${ORDER_URL}" ]; then
+                ORDER_URL=$(grep -o 'https://[-a-zA-Z0-9.]*\.trycloudflare\.com' "${BASE_DIR}/logs/tunnel_order.log" 2>/dev/null | tail -n 1)
+            fi
+            if [ -z "${ENVELOPE_URL}" ]; then
+                ENVELOPE_URL=$(grep -o 'https://[-a-zA-Z0-9.]*\.trycloudflare\.com' "${BASE_DIR}/logs/tunnel_envelope.log" 2>/dev/null | tail -n 1)
+            fi
+            if [ -n "${ORDER_URL}" ] && [ -n "${ENVELOPE_URL}" ]; then
+                echo -e "${GREEN}    [✓] Tunnels registered in ${i}s.${NC}"
+                break
+            fi
+            sleep 1
+        done
+
+        sync_worker_proxy "shreeji-order" "${ORDER_URL}"
+        sync_worker_proxy "shreeji-envelope" "${ENVELOPE_URL}"
+        echo -e "${GREEN}    [✓] Permanent Cloudflare Public Domains Ready!${NC}"
     fi
-    if ! pgrep -f "cloudflared tunnel.*8080" >/dev/null 2>&1 || tail -n 15 "${BASE_DIR}/logs/tunnel_envelope.log" 2>/dev/null | grep -E -q "Unauthorized: Tunnel not found|control stream error|failed to request quick Tunnel"; then
-        pkill -9 -f "cloudflared tunnel.*8080" 2>/dev/null || true
-        > "${BASE_DIR}/logs/tunnel_envelope.log"
-        nohup cloudflared tunnel --url http://127.0.0.1:8080 > "${BASE_DIR}/logs/tunnel_envelope.log" 2>&1 &
-        echo $! > "${BASE_DIR}/pids/tunnel_envelope.pid"
-        date +%s > "${BASE_DIR}/pids/cf_started_envelope"
-    fi
-    
-    echo -e "    [*] Waiting for Cloudflare tunnels to register (up to 25s)..."
-    ORDER_URL=""
-    ENVELOPE_URL=""
-    for i in $(seq 1 25); do
-        if [ -z "${ORDER_URL}" ]; then
-            ORDER_URL=$(grep -o 'https://[-a-zA-Z0-9.]*\.trycloudflare\.com' "${BASE_DIR}/logs/tunnel_order.log" 2>/dev/null | tail -n 1)
-        fi
-        if [ -z "${ENVELOPE_URL}" ]; then
-            ENVELOPE_URL=$(grep -o 'https://[-a-zA-Z0-9.]*\.trycloudflare\.com' "${BASE_DIR}/logs/tunnel_envelope.log" 2>/dev/null | tail -n 1)
-        fi
-        if [ -n "${ORDER_URL}" ] && [ -n "${ENVELOPE_URL}" ]; then
-            echo -e "${GREEN}    [✓] Tunnels registered in ${i}s.${NC}"
-            break
-        fi
-        sleep 1
-    done
-    
-    sync_worker_proxy "shreeji-order" "${ORDER_URL}"
-    sync_worker_proxy "shreeji-envelope" "${ENVELOPE_URL}"
-    
-    echo -e "${GREEN}    [✓] Permanent Cloudflare Public Domains Ready!${NC}"
 else
     echo -e "\n${YELLOW}[!] cloudflared is not installed. Run: pkg install cloudflared -y${NC}"
 fi
 
-# Ensure 30-min auto-restart script is present in BASE_DIR
-if [ -f "${ENVELOPE_DIR}/scripts/termux/auto-restart-30m.sh" ]; then
-    cp -f "${ENVELOPE_DIR}/scripts/termux/auto-restart-30m.sh" "${BASE_DIR}/auto-restart-30m.sh" 2>/dev/null || true
-    chmod +x "${BASE_DIR}/auto-restart-30m.sh" 2>/dev/null || true
-elif [ -f "${ORDERBOOK_DIR}/scripts/termux/auto-restart-30m.sh" ]; then
-    cp -f "${ORDERBOOK_DIR}/scripts/termux/auto-restart-30m.sh" "${BASE_DIR}/auto-restart-30m.sh" 2>/dev/null || true
-    chmod +x "${BASE_DIR}/auto-restart-30m.sh" 2>/dev/null || true
+# Sync latest helper scripts into $BASE_DIR
+if [ -n "${ENVELOPE_DIR}" ] && [ -d "${ENVELOPE_DIR}/scripts/termux" ]; then
+    cp -f "${ENVELOPE_DIR}/scripts/termux/"*.sh "${BASE_DIR}/" 2>/dev/null || true
+    chmod +x "${BASE_DIR}"/*.sh 2>/dev/null || true
 fi
 
-# Ensure crond daemon is running for hardware 30-min timer
+# Ensure crond daemon is running for scheduled recycle safety
 if command -v crond >/dev/null 2>&1; then
     pgrep crond >/dev/null 2>&1 || crond
 fi
@@ -281,12 +239,8 @@ fi
 # 6. Launch 24/7 Auto-Healer & Live Auto-Updater Watchdog
 echo -e "\n${BLUE}[5/5] Activating 24/7 Watchdog (Auto-Heal + Auto-Update)...${NC}"
 WATCHDOG_SCRIPT="${BASE_DIR}/watchdog.sh"
-if [ ! -f "${WATCHDOG_SCRIPT}" ]; then
-    if [ -f "${ENVELOPE_DIR}/scripts/termux/watchdog.sh" ]; then
-        WATCHDOG_SCRIPT="${ENVELOPE_DIR}/scripts/termux/watchdog.sh"
-    elif [ -f "${ORDERBOOK_DIR}/scripts/termux/watchdog.sh" ]; then
-        WATCHDOG_SCRIPT="${ORDERBOOK_DIR}/scripts/termux/watchdog.sh"
-    fi
+if [ ! -f "${WATCHDOG_SCRIPT}" ] && [ -n "${ENVELOPE_DIR}" ] && [ -f "${ENVELOPE_DIR}/scripts/termux/watchdog.sh" ]; then
+    WATCHDOG_SCRIPT="${ENVELOPE_DIR}/scripts/termux/watchdog.sh"
 fi
 
 if [ -f "${WATCHDOG_SCRIPT}" ]; then
@@ -311,24 +265,12 @@ fi
 echo -e "\n${GREEN}${BOLD}==============================================================================${NC}"
 echo -e "${GREEN}${BOLD}    🎉 YOUR OWN SERVER IS LIVE WITH 100% FREE PERMANENT DOMAINS!              ${NC}"
 echo -e "${GREEN}${BOLD}==============================================================================${NC}"
-
-echo -e "\n${CYAN}${BOLD}🌐 1. PERMANENT PUBLIC WEB DOMAINS (Free Forever - Access Anywhere):${NC}"
+echo -e "\n${CYAN}${BOLD}🌐 1. PERMANENT PUBLIC WEB DOMAINS:${NC}"
 echo -e "   • ${BOLD}Shreeji Order Book:${NC}     ${GREEN}${BOLD}https://shreeji-order.aryan76688.workers.dev${NC}"
 echo -e "   • ${BOLD}MARG Envelope Manager:${NC}  ${GREEN}${BOLD}https://shreeji-envelope.aryan76688.workers.dev${NC}"
-
-echo -e "\n${YELLOW}${BOLD}🏠 2. LOCAL WI-FI ACCESS (Superfast for Office PC / Laptop):${NC}"
+echo -e "\n${YELLOW}${BOLD}🏠 2. LOCAL WI-FI ACCESS:${NC}"
 echo -e "   • ${BOLD}Shreeji Order Book:${NC}     ${YELLOW}http://${WIFI_IP}:3000${NC}"
 echo -e "   • ${BOLD}MARG Envelope Manager:${NC}  ${YELLOW}http://${WIFI_IP}:8080${NC}"
-
-echo -e "\n${BOLD}📱 3. ON THIS PHONE (Local Browser):${NC}"
-echo -e "   • ${BOLD}Shreeji Order Book:${NC}     http://localhost:3000"
-echo -e "   • ${BOLD}MARG Envelope Manager:${NC}  http://localhost:8080"
-
-echo -e "\n${BOLD}⚡ 100% ZERO MONTHLY COST & TOTALLY INDEPENDENT:${NC}"
-echo -e "   • No domain purchase required."
-echo -e "   • No Railway subscription required."
-echo -e "   • Links never expire and never change."
-
 echo -e "\n${BOLD}🛠️ QUICK COMMANDS:${NC}"
 echo -e "   • Check status & URLs: ${CYAN}status${NC}   (or bash ~/shreeji/status.sh)"
 echo -e "   • View live watchdog:  ${CYAN}watchdog${NC} (or tail -f ~/shreeji/logs/watchdog.log)"

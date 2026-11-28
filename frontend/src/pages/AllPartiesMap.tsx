@@ -628,7 +628,10 @@ export const AllPartiesMap: React.FC<AllPartiesMapProps> = ({ onNavigate }) => {
     };
 
     fetchFleet();
-    const interval = setInterval(fetchFleet, 12000);
+    const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      fetchFleet();
+    }, 12000);
     return () => clearInterval(interval);
   }, [isAdminOrSuperAdmin, currentUser?.username]);
 

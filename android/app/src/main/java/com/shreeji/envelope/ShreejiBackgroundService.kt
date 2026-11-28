@@ -220,21 +220,26 @@ class ShreejiBackgroundService : Service(), LocationListener {
                         val fleetCode = connFleet.responseCode
                         connFleet.disconnect()
 
-                        // 2. Post to User Live Location
-                        val userUrl = URL("$base/api/users/live-location")
-                        val connUser = userUrl.openConnection() as HttpURLConnection
-                        connUser.requestMethod = "POST"
-                        connUser.setRequestProperty("Content-Type", "application/json")
-                        connUser.connectTimeout = 3000
-                        connUser.readTimeout = 3000
-                        connUser.doOutput = true
+                        // 2. Post to User Live Location only when auth token is stored (ingest endpoint already updates live map)
+                        var userCode = 0
+                        val authToken = prefs.getString("auth_token", null)
+                        if (!authToken.isNullOrBlank()) {
+                            val userUrl = URL("$base/api/users/live-location")
+                            val connUser = userUrl.openConnection() as HttpURLConnection
+                            connUser.requestMethod = "POST"
+                            connUser.setRequestProperty("Content-Type", "application/json")
+                            connUser.setRequestProperty("Authorization", "Bearer $authToken")
+                            connUser.connectTimeout = 3000
+                            connUser.readTimeout = 3000
+                            connUser.doOutput = true
 
-                        OutputStreamWriter(connUser.outputStream).use { writer ->
-                            writer.write(legacyUserJson.toString())
-                            writer.flush()
+                            OutputStreamWriter(connUser.outputStream).use { writer ->
+                                writer.write(legacyUserJson.toString())
+                                writer.flush()
+                            }
+                            userCode = connUser.responseCode
+                            connUser.disconnect()
                         }
-                        val userCode = connUser.responseCode
-                        connUser.disconnect()
 
                         if (fleetCode == 200 || userCode == 200) {
                             break

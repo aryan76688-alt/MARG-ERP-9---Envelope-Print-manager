@@ -2,11 +2,19 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
 import './index.css';
-import { ensureInitialPartiesLoaded } from './offline/db';
 import { ErrorBoundary } from './components/ErrorBoundary';
 
-// Ensure all 1,836 bundled parties are preloaded into offline storage on initial startup
-ensureInitialPartiesLoaded().catch(console.warn);
+// Defer offline party DB pre-seeding until idle so first paint stays fast
+const scheduleIdleSeed = () => {
+  import('./offline/db')
+    .then(({ ensureInitialPartiesLoaded }) => ensureInitialPartiesLoaded())
+    .catch(console.warn);
+};
+if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+  (window as any).requestIdleCallback(scheduleIdleSeed, { timeout: 3000 });
+} else {
+  setTimeout(scheduleIdleSeed, 1500);
+}
 
 ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
   <React.StrictMode>

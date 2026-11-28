@@ -68,9 +68,21 @@ export function openEnvelopeDB(): Promise<IDBDatabase> {
   });
 }
 
-import initialPartiesData from './initialPartiesData.json';
+let _bundledPartiesCache: Party[] | null = null;
 
-const BUNDLED_PARTIES: Party[] = (initialPartiesData as any[]) || [];
+async function loadBundledParties(): Promise<Party[]> {
+  if (_bundledPartiesCache !== null) {
+    return _bundledPartiesCache;
+  }
+  try {
+    const mod = await import('./initialPartiesData.json');
+    const arr = (mod.default || mod) as unknown as Party[];
+    _bundledPartiesCache = Array.isArray(arr) ? arr : [];
+  } catch {
+    _bundledPartiesCache = [];
+  }
+  return _bundledPartiesCache;
+}
 
 // -------------------------------------------------------------
 // Parties Offline Cache & Auto-Seeding
@@ -78,6 +90,18 @@ const BUNDLED_PARTIES: Party[] = (initialPartiesData as any[]) || [];
 
 export async function ensureInitialPartiesLoaded(): Promise<number> {
   try {
+    if (typeof localStorage !== 'undefined' && localStorage.getItem('bundled_parties_seeded_v1') === '1') {
+      const db = await openEnvelopeDB();
+      const count = await new Promise<number>((resolve) => {
+        const tx = db.transaction('parties', 'readonly');
+        const req = tx.objectStore('parties').count();
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(0);
+      });
+      if (count > 0) return count;
+    }
+
+    const bundled = await loadBundledParties();
     const db = await openEnvelopeDB();
     return new Promise((resolve) => {
       const tx = db.transaction('parties', 'readwrite');
@@ -86,24 +110,30 @@ export async function ensureInitialPartiesLoaded(): Promise<number> {
 
       countReq.onsuccess = () => {
         const count = countReq.result;
-        if (count < BUNDLED_PARTIES.length) {
-          console.log(`Seeding IndexedDB with ${BUNDLED_PARTIES.length} bundled parties...`);
-          for (const p of BUNDLED_PARTIES) {
+        if (count < bundled.length) {
+          console.log(`Seeding IndexedDB with ${bundled.length} bundled parties...`);
+          for (const p of bundled) {
             if (p.id) {
               store.put(p);
             }
           }
-          resolve(BUNDLED_PARTIES.length);
+          try {
+            localStorage.setItem('bundled_parties_seeded_v1', '1');
+          } catch {}
+          resolve(bundled.length);
         } else {
+          try {
+            localStorage.setItem('bundled_parties_seeded_v1', '1');
+          } catch {}
           resolve(count);
         }
       };
 
-      countReq.onerror = () => resolve(BUNDLED_PARTIES.length);
+      countReq.onerror = () => resolve(bundled.length);
     });
   } catch (err) {
     console.warn('ensureInitialPartiesLoaded error:', err);
-    return BUNDLED_PARTIES.length;
+    return 0;
   }
 }
 
@@ -131,24 +161,23 @@ export async function updatePartyInOfflineCache(party: Party): Promise<void> {
 export async function getAllOfflineParties(): Promise<Party[]> {
   try {
     const db = await openEnvelopeDB();
-    return new Promise((resolve) => {
+    const list = await new Promise<Party[]>((resolve) => {
       const tx = db.transaction('parties', 'readonly');
       const store = tx.objectStore('parties');
       const request = store.getAll();
-      request.onsuccess = () => {
-        const list = request.result || [];
-        if (list.length === 0 && BUNDLED_PARTIES.length > 0) {
-          // Immediately trigger background seed
-          cachePartiesOffline(BUNDLED_PARTIES).catch(() => {});
-          resolve(BUNDLED_PARTIES);
-        } else {
-          resolve(list);
-        }
-      };
-      request.onerror = () => resolve(BUNDLED_PARTIES);
+      request.onsuccess = () => resolve(request.result || []);
+      request.onerror = () => resolve([]);
     });
+    if (list.length > 0) {
+      return list;
+    }
+    const bundled = await loadBundledParties();
+    if (bundled.length > 0) {
+      cachePartiesOffline(bundled).catch(() => {});
+    }
+    return bundled;
   } catch {
-    return BUNDLED_PARTIES;
+    return await loadBundledParties();
   }
 }
 

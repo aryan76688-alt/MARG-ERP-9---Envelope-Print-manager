@@ -69,4 +69,5 @@ jobs:
           curl -fsS -m 20 -X POST "https://shreeji-envelope.aryan76688.workers.dev/api/system/server-update" \
             -H "User-Agent: Mozilla/5.0" \
             -H "Content-Type: application/json" \
-            -d '{}' || echo "Termux webhook unreachable right now; 2-minute watchdog will auto-pull."
+            -H "X-Update-Secret: ${{ secrets.SERVER_UPDATE_SECRET }}" \
+            -d '{}' || echo "Termux webhook unreachable right now; watchdog will auto-pull."

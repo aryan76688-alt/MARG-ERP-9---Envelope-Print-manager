@@ -1,6 +1,9 @@
 import os
 import io
+import gc
+import hmac
 import json
+import socket
 import datetime
 from typing import Optional, List, Dict, Any
 from fastapi import FastAPI, Depends, HTTPException, Query, UploadFile, File, Form, status, Response, Request, Body
@@ -10,9 +13,9 @@ from fastapi.responses import StreamingResponse, JSONResponse, FileResponse, HTM
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
-from sqlalchemy import func, or_, desc, case
+from sqlalchemy import func, or_, desc, case, text
 
-from database import engine, get_db, init_db, SessionLocal
+from database import engine, get_db, init_db, SessionLocal, is_sqlite as DB_IS_SQLITE
 from models import (
     Party, SenderSettings, AppSettings, PrintJob, PrintCase, ImportJob, ImportErrorLog, User, Item,
     Vehicle, VehicleAssignment, Trip, TripStop, GPSLocationHistory, FleetAlert, FuelRecord, VehicleMaintenance
@@ -39,6 +42,8 @@ import requests
 from cache_manager import cache_mgr
 import gdrive_service
 import secrets
+
+SERVER_START_TIME = time.time()
 
 def calculate_haversine_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     """Calculates distance in meters between two GPS coordinates using Haversine formula."""
@@ -249,6 +254,20 @@ def startup_event():
         start_google_sheets_auto_sync(SessionLocal)
     except Exception as e:
         print("Startup Google Sheets auto-sync notice:", e)
+    try:
+        _load_live_locations()
+    except Exception as e:
+        print("Startup live locations load notice:", e)
+    try:
+        db_cfg = SessionLocal()
+        try:
+            app_set = db_cfg.query(AppSettings).first()
+            if app_set:
+                _sync_server_config_files(app_set)
+        finally:
+            db_cfg.close()
+    except Exception as e:
+        print("Startup server config sync notice:", e)
 
 WEEKDAY_GUJARATI_MAP = {
     "MONDAY": "સોમવાર",
@@ -631,33 +650,57 @@ def get_dashboard_stats(
     filter_period: str = Query("this_month", pattern="^(today|7_days|this_month|custom|all)$"),
     db: Session = Depends(get_db)
 ):
+    cache_key = f"dashboard:stats:{filter_period}"
+    cached = cache_mgr.get(cache_key)
+    if cached is not None:
+        return cached
+
     now = datetime.datetime.now(datetime.timezone.utc)
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    today_naive_start = datetime.datetime.combine(now.date(), datetime.time.min)
 
-    # Total parties
-    total_parties = db.query(Party).filter(Party.is_active == True).count()
+    period_start = None
+    if filter_period == "today":
+        period_start = today_naive_start
+    elif filter_period == "7_days":
+        period_start = datetime.datetime.combine((now - datetime.timedelta(days=6)).date(), datetime.time.min)
+    elif filter_period == "this_month":
+        period_start = today_naive_start.replace(day=1)
 
-    # Total envelopes printed (cases sum)
-    total_envelopes = db.query(func.sum(PrintJob.total_cases)).filter(PrintJob.status == "Printed").scalar() or 0
+    # Total parties & cases
+    total_parties = db.query(func.count(Party.id)).filter(Party.is_active == True).scalar() or 0
+    total_cases = db.query(func.count(PrintCase.id)).scalar() or 0
 
-    # Total cases
-    total_cases = db.query(PrintCase).count()
+    # Aggregate print job counts & sums in a single grouped query
+    job_base_q = db.query(
+        PrintJob.status,
+        func.count(PrintJob.id),
+        func.coalesce(func.sum(PrintJob.total_cases), 0)
+    )
+    if period_start is not None:
+        job_base_q = job_base_q.filter(PrintJob.created_at >= period_start)
 
-    # Total print jobs
-    total_jobs = db.query(PrintJob).count()
+    status_rows = job_base_q.group_by(PrintJob.status).all()
+    printed_count = pending_count = failed_count = total_jobs = total_envelopes = 0
+    for st_val, cnt_val, cases_sum in status_rows:
+        cnt = int(cnt_val or 0)
+        csum = int(cases_sum or 0)
+        total_jobs += cnt
+        if st_val == "Printed":
+            printed_count = cnt
+            total_envelopes += csum
+        elif st_val == "Pending":
+            pending_count = cnt
+        elif st_val == "Failed":
+            failed_count = cnt
 
-    # Today's prints
-    todays_prints = db.query(func.sum(PrintJob.total_cases)).filter(
-        PrintJob.created_at >= today_start,
+    # Today's prints (using naive UTC start matching PrintJob.created_at default)
+    todays_prints = db.query(func.coalesce(func.sum(PrintJob.total_cases), 0)).filter(
+        PrintJob.created_at >= today_naive_start,
         PrintJob.status == "Printed"
     ).scalar() or 0
 
-    # Print Summary Breakdown
-    printed_count = db.query(PrintJob).filter(PrintJob.status == "Printed").count()
-    pending_count = db.query(PrintJob).filter(PrintJob.status == "Pending").count()
-    failed_count = db.query(PrintJob).filter(PrintJob.status == "Failed").count()
-
-    # Recent Activity (Last 10 jobs)
+    # Recent Activity (Last 8 jobs)
     recent_jobs = db.query(PrintJob).order_by(desc(PrintJob.created_at)).limit(8).all()
     recent_activity = []
     for j in recent_jobs:
@@ -674,27 +717,30 @@ def get_dashboard_stats(
             "weight": f"{j.total_weight:.2f} KG"
         })
 
-    # Monthly / Daily Print Trend
-    # Query last 7 days or months
+    # 7-Day Print Trend in a single DB query instead of 7 sequential queries
+    seven_days_start = datetime.datetime.combine((now - datetime.timedelta(days=6)).date(), datetime.time.min)
+    recent_trend_rows = db.query(PrintJob.created_at, PrintJob.total_cases).filter(
+        PrintJob.created_at >= seven_days_start
+    ).all()
+    day_totals: Dict[datetime.date, int] = {}
+    for created_dt, t_cases in recent_trend_rows:
+        if created_dt is not None:
+            d_key = created_dt.date() if hasattr(created_dt, "date") else created_dt
+            day_totals[d_key] = day_totals.get(d_key, 0) + int(t_cases or 0)
+
     trend_labels = []
     trend_data = []
     for i in range(6, -1, -1):
         day_date = (now - datetime.timedelta(days=i)).date()
-        day_start = datetime.datetime.combine(day_date, datetime.time.min)
-        day_end = datetime.datetime.combine(day_date, datetime.time.max)
-        day_cases = db.query(func.sum(PrintJob.total_cases)).filter(
-            PrintJob.created_at >= day_start,
-            PrintJob.created_at <= day_end
-        ).scalar() or 0
         trend_labels.append(day_date.strftime("%a %d"))
-        trend_data.append(int(day_cases))
+        trend_data.append(day_totals.get(day_date, 0))
 
-    return {
+    result = {
         "metrics": {
-            "total_parties": total_parties,
+            "total_parties": int(total_parties),
             "total_envelopes_printed": int(total_envelopes),
-            "total_cases": total_cases,
-            "print_jobs": total_jobs,
+            "total_cases": int(total_cases),
+            "print_jobs": int(total_jobs),
             "todays_prints": int(todays_prints)
         },
         "print_summary": {
@@ -708,6 +754,8 @@ def get_dashboard_stats(
         },
         "recent_activity": recent_activity
     }
+    cache_mgr.set(cache_key, result, ttl_seconds=15.0)
+    return result
 
 # ==========================================
 # 2. PARTIES CRUD & AUTOCOMPLETE
@@ -2442,10 +2490,14 @@ def start_google_sheets_auto_sync(session_factory):
         # Wait 5 seconds after startup before initial sync
         time.sleep(5)
         while True:
+            sleep_seconds = 180
             try:
                 db = session_factory()
                 try:
                     app_set = db.query(AppSettings).first()
+                    if app_set:
+                        interval_mins = max(1, min(60, int(getattr(app_set, "google_sheet_sync_interval_minutes", 5) or 5)))
+                        sleep_seconds = interval_mins * 60
                     if app_set and getattr(app_set, "auto_sync_google_sheet", True):
                         sheet_id = getattr(app_set, "google_sheet_id", None) or "1nZ_B6HBDjTDcLey5x1784b2o8r0nKweafWVUY8JW0wg"
                         api_key = getattr(app_set, "google_sheets_api_key", None) or "AIzaSyBqmmiMRBWeV1s7Kpie1DlE6HIHKSnVuLg"
@@ -2508,8 +2560,8 @@ def start_google_sheets_auto_sync(session_factory):
             except Exception as e:
                 print("[AutoSync GoogleSheet] Auto-sync loop notice:", e)
 
-            # Sleep 180 seconds (3 minutes) before next check
-            time.sleep(180)
+            # Sleep configured interval (default 5 min, min 60s) before next check
+            time.sleep(max(60, sleep_seconds))
 
     t = threading.Thread(target=_loop, daemon=True)
     t.start()
@@ -2517,12 +2569,13 @@ def start_google_sheets_auto_sync(session_factory):
 @app.get("/api/routes/auto-sync-status")
 def get_auto_sync_status(db: Session = Depends(get_db)):
     app_set = db.query(AppSettings).first()
+    interval_mins = max(1, min(60, int(getattr(app_set, "google_sheet_sync_interval_minutes", 5) or 5))) if app_set else 5
     return {
         "auto_sync_enabled": getattr(app_set, "auto_sync_google_sheet", True),
         "sheet_id": getattr(app_set, "google_sheet_id", "1nZ_B6HBDjTDcLey5x1784b2o8r0nKweafWVUY8JW0wg"),
         "last_sync_time": getattr(app_set, "last_google_sheet_sync_time", None),
         "last_sync_status": getattr(app_set, "last_google_sheet_sync_status", None),
-        "interval_seconds": 180
+        "interval_seconds": interval_mins * 60
     }
 
 @app.post("/api/routes/upload-file")
@@ -3301,6 +3354,7 @@ def _execute_update_print_job(job: PrintJob, req: CreatePrintJobRequest, db: Ses
 
         db.commit()
         db.refresh(job)
+        cache_mgr.clear_prefix("dashboard:")
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=f"Failed to update print job: {str(e)}")
@@ -3510,6 +3564,7 @@ def create_print_job(req: CreatePrintJobRequest, db: Session = Depends(get_db)):
 
         db.commit()
         db.refresh(job)
+        cache_mgr.clear_prefix("dashboard:")
     except HTTPException:
         db.rollback()
         raise
@@ -3649,6 +3704,7 @@ def create_bulk_print_jobs(req: BulkPrintJobsRequest, db: Session = Depends(get_
             created_jobs.append(job.id)
 
         db.commit()
+        cache_mgr.clear_prefix("dashboard:")
     except HTTPException:
         db.rollback()
         raise
@@ -4258,6 +4314,7 @@ def delete_print_job(job_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Print job not found")
     db.delete(job)
     db.commit()
+    cache_mgr.clear_prefix("dashboard:")
     return {"message": f"Print job '{job.job_number}' deleted successfully"}
 
 # ==========================================
@@ -4319,7 +4376,20 @@ def get_settings(db: Session = Depends(get_db)):
             "iv_fluids_json": getattr(app_set, "iv_fluids_json", None) or '["NS", "RL", "DNS", "METRO"]',
             "iv_volumes_json": getattr(app_set, "iv_volumes_json", None) or '["100ML", "250ML", "500ML", "1LTR"]',
             "google_sheets_api_key": getattr(app_set, "google_sheets_api_key", None) or "AIzaSyBqmmiMRBWeV1s7Kpie1DlE6HIHKSnVuLg",
-            "google_sheet_id": getattr(app_set, "google_sheet_id", None) or ""
+            "google_sheet_id": getattr(app_set, "google_sheet_id", None) or "",
+            "google_sheet_sync_interval_minutes": int(getattr(app_set, "google_sheet_sync_interval_minutes", 5) or 5),
+            "server_auto_update_enabled": bool(getattr(app_set, "server_auto_update_enabled", True)),
+            "server_update_interval_minutes": int(getattr(app_set, "server_update_interval_minutes", 2) or 2),
+            "server_update_branch": getattr(app_set, "server_update_branch", "main") or "main",
+            "server_zero_downtime_update": bool(getattr(app_set, "server_zero_downtime_update", True)),
+            "server_skip_unchanged_deps": bool(getattr(app_set, "server_skip_unchanged_deps", True)),
+            "server_recycle_mode": getattr(app_set, "server_recycle_mode", "memory_or_daily") or "memory_or_daily",
+            "server_recycle_memory_mb": int(getattr(app_set, "server_recycle_memory_mb", 450) or 450),
+            "server_recycle_time": getattr(app_set, "server_recycle_time", "03:00") or "03:00",
+            "server_tunnel_mode": getattr(app_set, "server_tunnel_mode", "auto") or "auto",
+            "server_emergency_poll_seconds": int(getattr(app_set, "server_emergency_poll_seconds", 8) or 8),
+            "server_dashboard_refresh_seconds": int(getattr(app_set, "server_dashboard_refresh_seconds", 20) or 20),
+            "server_log_max_mb": int(getattr(app_set, "server_log_max_mb", 5) or 5),
         }
     }
 
@@ -4382,8 +4452,17 @@ def update_settings(payload: Dict[str, Any], db: Session = Depends(get_db)):
             app_set.google_sheets_api_key = str(a_data["google_sheets_api_key"]).strip()
         if "google_sheet_id" in a_data:
             app_set.google_sheet_id = str(a_data["google_sheet_id"]).strip()
+        if "google_sheet_sync_interval_minutes" in a_data:
+            app_set.google_sheet_sync_interval_minutes = max(1, min(60, int(a_data["google_sheet_sync_interval_minutes"])))
+        _apply_server_config_to_model(app_set, a_data)
 
     db.commit()
+    try:
+        app_set_ref = db.query(AppSettings).first()
+        if app_set_ref:
+            _sync_server_config_files(app_set_ref)
+    except Exception as cfg_err:
+        print("Server config sync notice:", cfg_err)
     return {"message": "Settings updated successfully"}
 
 # ==========================================
@@ -5131,6 +5210,7 @@ def submit_proof_of_delivery(req: PODRecordRequest, db: Session = Depends(get_db
                     job.geofence_verified = geofence_verified
 
     db.commit()
+    cache_mgr.clear_prefix("dashboard:")
     if job:
         db.refresh(job)
     if party:
@@ -5192,6 +5272,8 @@ def sync_batch_pod(req: BatchPODSyncRequest, db: Session = Depends(get_db)):
             updated_ids.append(job.id)
 
     db.commit()
+    if updated_ids:
+        cache_mgr.clear_prefix("dashboard:")
     return {
         "success": True,
         "synced_count": len(updated_ids),
@@ -6455,46 +6537,349 @@ def get_app_version():
     }
 
 # -------------------------------------------------------------
-# System Server Status, Auto-Update & Process Management
+# System Server Status, Health, Auto-Update & Always-On Config
 # -------------------------------------------------------------
-import socket
+
+ALLOWED_RECYCLE_MODES = {"off", "memory_or_daily", "every_30m", "every_2h", "every_6h", "daily_3am"}
+ALLOWED_TUNNEL_MODES = {"auto", "named_tunnel", "quick_tunnel"}
 
 def _get_system_base_dir() -> str:
-    home_dir = os.path.expanduser("~")
-    return os.path.join(home_dir, "shreeji")
+    override = os.environ.get("SHREEJI_BASE_DIR", "").strip()
+    if override:
+        return override
+    return os.path.join(os.path.expanduser("~"), "shreeji")
 
-@app.get("/api/system/server-status")
-def get_system_server_status():
-    repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+def _is_termux_env() -> bool:
+    return os.path.exists("/data/data/com.termux") or "com.termux" in os.environ.get("PREFIX", "")
+
+def _sanitize_git_branch(raw: Optional[str]) -> str:
+    val = (raw or "main").strip()
+    return val if re.match(r"^[A-Za-z0-9._/-]{1,48}$", val) else "main"
+
+def _sanitize_hhmm(raw: Optional[str], default: str = "03:00") -> str:
+    val = (raw or default).strip()
+    if re.match(r"^([01]\d|2[0-3]):[0-5]\d$", val):
+        return val
+    return default
+
+def _clamp_int(val: Any, default: int, lo: int, hi: int) -> int:
+    try:
+        return max(lo, min(hi, int(val)))
+    except Exception:
+        return default
+
+def _serialize_server_config(app_set: Optional[AppSettings], base_dir: str) -> Dict[str, Any]:
+    auto_flag_disabled = os.path.exists(os.path.join(base_dir, ".auto_update_disabled"))
+    named_token_path = os.path.join(base_dir, ".cf_tunnel_token")
+    has_named_token = bool(os.environ.get("CF_TUNNEL_TOKEN", "").strip()) or (
+        os.path.isfile(named_token_path) and os.path.getsize(named_token_path) > 0
+    )
+    if not app_set:
+        return {
+            "server_auto_update_enabled": not auto_flag_disabled,
+            "server_update_interval_minutes": 2,
+            "server_update_branch": "main",
+            "server_zero_downtime_update": True,
+            "server_skip_unchanged_deps": True,
+            "server_recycle_mode": "memory_or_daily",
+            "server_recycle_memory_mb": 450,
+            "server_recycle_time": "03:00",
+            "server_tunnel_mode": "auto",
+            "has_named_tunnel_token": has_named_token,
+            "server_emergency_poll_seconds": 8,
+            "server_dashboard_refresh_seconds": 20,
+            "server_log_max_mb": 5,
+            "google_sheet_sync_interval_minutes": 5,
+            "has_update_secret": bool(os.environ.get("SERVER_UPDATE_SECRET", "").strip()),
+        }
+    return {
+        "server_auto_update_enabled": bool(getattr(app_set, "server_auto_update_enabled", True)) and (not auto_flag_disabled),
+        "server_update_interval_minutes": _clamp_int(getattr(app_set, "server_update_interval_minutes", 2), 2, 1, 60),
+        "server_update_branch": _sanitize_git_branch(getattr(app_set, "server_update_branch", "main")),
+        "server_zero_downtime_update": bool(getattr(app_set, "server_zero_downtime_update", True)),
+        "server_skip_unchanged_deps": bool(getattr(app_set, "server_skip_unchanged_deps", True)),
+        "server_recycle_mode": getattr(app_set, "server_recycle_mode", "memory_or_daily") or "memory_or_daily",
+        "server_recycle_memory_mb": _clamp_int(getattr(app_set, "server_recycle_memory_mb", 450), 450, 150, 4096),
+        "server_recycle_time": _sanitize_hhmm(getattr(app_set, "server_recycle_time", "03:00")),
+        "server_tunnel_mode": getattr(app_set, "server_tunnel_mode", "auto") or "auto",
+        "has_named_tunnel_token": has_named_token,
+        "server_emergency_poll_seconds": _clamp_int(getattr(app_set, "server_emergency_poll_seconds", 8), 8, 3, 60),
+        "server_dashboard_refresh_seconds": _clamp_int(getattr(app_set, "server_dashboard_refresh_seconds", 20), 20, 10, 300),
+        "server_log_max_mb": _clamp_int(getattr(app_set, "server_log_max_mb", 5), 5, 1, 100),
+        "google_sheet_sync_interval_minutes": _clamp_int(getattr(app_set, "google_sheet_sync_interval_minutes", 5), 5, 1, 60),
+        "has_update_secret": bool(os.environ.get("SERVER_UPDATE_SECRET", "").strip()),
+    }
+
+def _apply_server_config_to_model(app_set: AppSettings, data: Dict[str, Any]) -> None:
+    if "server_auto_update_enabled" in data:
+        app_set.server_auto_update_enabled = bool(data["server_auto_update_enabled"])
+    if "server_update_interval_minutes" in data:
+        app_set.server_update_interval_minutes = _clamp_int(data["server_update_interval_minutes"], 2, 1, 60)
+    if "server_update_branch" in data:
+        app_set.server_update_branch = _sanitize_git_branch(str(data["server_update_branch"]))
+    if "server_zero_downtime_update" in data:
+        app_set.server_zero_downtime_update = bool(data["server_zero_downtime_update"])
+    if "server_skip_unchanged_deps" in data:
+        app_set.server_skip_unchanged_deps = bool(data["server_skip_unchanged_deps"])
+    if "server_recycle_mode" in data:
+        mode = str(data["server_recycle_mode"]).strip()
+        if mode in ALLOWED_RECYCLE_MODES:
+            app_set.server_recycle_mode = mode
+    if "server_recycle_memory_mb" in data:
+        app_set.server_recycle_memory_mb = _clamp_int(data["server_recycle_memory_mb"], 450, 150, 4096)
+    if "server_recycle_time" in data:
+        app_set.server_recycle_time = _sanitize_hhmm(str(data["server_recycle_time"]))
+    if "server_tunnel_mode" in data:
+        tmode = str(data["server_tunnel_mode"]).strip()
+        if tmode in ALLOWED_TUNNEL_MODES:
+            app_set.server_tunnel_mode = tmode
+    if "server_emergency_poll_seconds" in data:
+        app_set.server_emergency_poll_seconds = _clamp_int(data["server_emergency_poll_seconds"], 8, 3, 60)
+    if "server_dashboard_refresh_seconds" in data:
+        app_set.server_dashboard_refresh_seconds = _clamp_int(data["server_dashboard_refresh_seconds"], 20, 10, 300)
+    if "server_log_max_mb" in data:
+        app_set.server_log_max_mb = _clamp_int(data["server_log_max_mb"], 5, 1, 100)
+    if "google_sheet_sync_interval_minutes" in data:
+        app_set.google_sheet_sync_interval_minutes = _clamp_int(data["google_sheet_sync_interval_minutes"], 5, 1, 60)
+
+def _sync_server_config_files(app_set: AppSettings) -> None:
+    """Writes validated Termux bash & JSON config files + auto-update flag so shell scripts read live UI settings."""
     base_dir = _get_system_base_dir()
-    auto_update_flag = os.path.join(base_dir, ".auto_update_disabled")
-    
-    # 1. Local Git Info
+    os.makedirs(base_dir, exist_ok=True)
+    auto_flag = os.path.join(base_dir, ".auto_update_disabled")
+    auto_enabled = bool(getattr(app_set, "server_auto_update_enabled", True))
+    if auto_enabled:
+        if os.path.exists(auto_flag):
+            try:
+                os.remove(auto_flag)
+            except Exception:
+                pass
+    else:
+        try:
+            with open(auto_flag, "w", encoding="utf-8") as f:
+                f.write(datetime.datetime.now().isoformat())
+        except Exception:
+            pass
+
+    cfg = _serialize_server_config(app_set, base_dir)
+    env_lines = [
+        f"SERVER_AUTO_UPDATE_ENABLED={1 if cfg['server_auto_update_enabled'] else 0}",
+        f"SERVER_UPDATE_INTERVAL_MINUTES={cfg['server_update_interval_minutes']}",
+        f"SERVER_UPDATE_BRANCH={cfg['server_update_branch']}",
+        f"SERVER_ZERO_DOWNTIME_UPDATE={1 if cfg['server_zero_downtime_update'] else 0}",
+        f"SERVER_SKIP_UNCHANGED_DEPS={1 if cfg['server_skip_unchanged_deps'] else 0}",
+        f"SERVER_RECYCLE_MODE={cfg['server_recycle_mode']}",
+        f"SERVER_RECYCLE_MEMORY_MB={cfg['server_recycle_memory_mb']}",
+        f"SERVER_RECYCLE_TIME={cfg['server_recycle_time']}",
+        f"SERVER_TUNNEL_MODE={cfg['server_tunnel_mode']}",
+        f"SERVER_LOG_MAX_MB={cfg['server_log_max_mb']}",
+    ]
+    env_tmp = os.path.join(base_dir, ".server_config.env.tmp")
+    env_path = os.path.join(base_dir, "server_config.env")
+    with open(env_tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(env_lines) + "\n")
+    os.replace(env_tmp, env_path)
+
+    json_tmp = os.path.join(base_dir, ".server_config.json.tmp")
+    json_path = os.path.join(base_dir, "server_config.json")
+    with open(json_tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+    os.replace(json_tmp, json_path)
+
+def _get_git_local_info(repo_dir: str) -> tuple:
+    cached = cache_mgr.get("system:git_local")
+    if cached:
+        return cached
     try:
         current_commit = subprocess.check_output(['git', 'rev-parse', '--short', 'HEAD'], cwd=repo_dir, timeout=3).decode().strip()
         commit_date = subprocess.check_output(['git', 'log', '-1', '--format=%cd', '--date=relative'], cwd=repo_dir, timeout=3).decode().strip()
         commit_message = subprocess.check_output(['git', 'log', '-1', '--pretty=%s'], cwd=repo_dir, timeout=3).decode().strip()
     except Exception as e:
         current_commit, commit_date, commit_message = "unknown", "", str(e)
+    res = (current_commit, commit_date, commit_message)
+    cache_mgr.set("system:git_local", res, ttl_seconds=15.0)
+    return res
 
-    # 2. Remote Git Info from GitHub
+def _get_git_remote_commit(repo_dir: str, branch: str, current_commit: str, force_refresh: bool = False) -> str:
+    cache_key = f"system:git_remote:{branch}"
+    if not force_refresh:
+        cached = cache_mgr.get(cache_key)
+        if cached:
+            return cached
     try:
-        ls_out = subprocess.check_output(['git', 'ls-remote', 'origin', 'refs/heads/main'], cwd=repo_dir, timeout=5).decode().strip()
+        ls_out = subprocess.check_output(
+            ['git', 'ls-remote', 'origin', f'refs/heads/{branch}'],
+            cwd=repo_dir,
+            timeout=5
+        ).decode().strip()
         remote_commit = ls_out.split()[0][:7] if ls_out else current_commit
     except Exception:
         remote_commit = current_commit
+    cache_mgr.set(cache_key, remote_commit, ttl_seconds=45.0)
+    return remote_commit
 
+def _get_system_telemetry(base_dir: str, is_termux: bool) -> Dict[str, Any]:
+    memory_rss_mb = None
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    kb = int(line.split()[1])
+                    memory_rss_mb = round(kb / 1024.0, 1)
+                    break
+    except Exception:
+        pass
+
+    sys_ram_total_mb = None
+    sys_ram_used_mb = None
+    try:
+        meminfo = {}
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2:
+                    meminfo[parts[0].rstrip(":")] = int(parts[1])
+        total_kb = meminfo.get("MemTotal", 0)
+        avail_kb = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
+        if total_kb > 0:
+            sys_ram_total_mb = round(total_kb / 1024.0, 0)
+            sys_ram_used_mb = round(max(0, total_kb - avail_kb) / 1024.0, 0)
+    except Exception:
+        pass
+
+    disk_free_gb = None
+    disk_used_pct = None
+    try:
+        du = shutil.disk_usage(base_dir if os.path.exists(base_dir) else os.path.expanduser("~"))
+        disk_free_gb = round(du.free / (1024 ** 3), 2)
+        disk_used_pct = round((du.used / du.total) * 100.0, 1) if du.total > 0 else 0.0
+    except Exception:
+        pass
+
+    cpu_load_1m = None
+    try:
+        cpu_load_1m = round(os.getloadavg()[0], 2)
+    except Exception:
+        pass
+
+    battery_info = {"battery_pct": None, "battery_plugged": None, "battery_temp_c": None}
+    if is_termux and shutil.which("termux-battery-status"):
+        cached_bat = cache_mgr.get("system:battery")
+        if cached_bat is not None:
+            battery_info = cached_bat
+        else:
+            try:
+                out = subprocess.check_output(["termux-battery-status"], timeout=2).decode().strip()
+                bdata = json.loads(out)
+                battery_info = {
+                    "battery_pct": bdata.get("percentage"),
+                    "battery_plugged": bdata.get("plugged") not in (None, "UNPLUGGED"),
+                    "battery_temp_c": bdata.get("temperature"),
+                }
+            except Exception:
+                pass
+            cache_mgr.set("system:battery", battery_info, ttl_seconds=30.0)
+
+    return {
+        "memory_rss_mb": memory_rss_mb,
+        "system_ram_used_mb": sys_ram_used_mb,
+        "system_ram_total_mb": sys_ram_total_mb,
+        "disk_free_gb": disk_free_gb,
+        "disk_used_pct": disk_used_pct,
+        "cpu_load_1m": cpu_load_1m,
+        **battery_info,
+    }
+
+def _get_tunnel_telemetry(base_dir: str, tunnel_mode: str) -> Dict[str, Any]:
+    cloudflared_running = False
+    named_running = False
+    try:
+        pg = subprocess.check_output(["pgrep", "-fa", "cloudflared"], timeout=2).decode()
+        cloudflared_running = bool(pg.strip())
+        named_running = "tunnel" in pg and "run" in pg
+    except Exception:
+        pass
+
+    def _extract_url(name: str) -> Optional[str]:
+        lp = os.path.join(base_dir, "logs", f"tunnel_{name}.log")
+        if not os.path.isfile(lp):
+            return None
+        try:
+            with open(lp, "r", encoding="utf-8", errors="replace") as f:
+                txt = f.read()[-12000:]
+            matches = re.findall(r"https://[-a-zA-Z0-9.]+\.trycloudflare\.com", txt)
+            return matches[-1] if matches else None
+        except Exception:
+            return None
+
+    def _read_backoff(name: str) -> int:
+        bp = os.path.join(base_dir, "pids", f"cf_backoff_{name}")
+        if not os.path.isfile(bp):
+            return 0
+        try:
+            with open(bp, "r", encoding="utf-8") as f:
+                until_ts = int(f.read().strip() or 0)
+            return max(0, until_ts - int(time.time()))
+        except Exception:
+            return 0
+
+    token_path = os.path.join(base_dir, ".cf_tunnel_token")
+    named_configured = bool(os.environ.get("CF_TUNNEL_TOKEN", "").strip()) or (
+        os.path.isfile(token_path) and os.path.getsize(token_path) > 0
+    )
+
+    return {
+        "cloudflared_running": cloudflared_running,
+        "active_type": "named_tunnel" if named_running else ("quick_tunnel" if cloudflared_running else "offline"),
+        "configured_mode": tunnel_mode,
+        "named_tunnel_configured": named_configured,
+        "envelope_tunnel_url": _extract_url("envelope"),
+        "order_tunnel_url": _extract_url("order"),
+        "envelope_backoff_seconds": _read_backoff("envelope"),
+        "order_backoff_seconds": _read_backoff("order"),
+    }
+
+@app.api_route("/api/health", methods=["GET", "HEAD"])
+def get_system_health(db: Session = Depends(get_db)):
+    """Lightweight health check for uptime monitors, CI, and UI reconnect polling."""
+    repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    db_ok = False
+    try:
+        db.execute(text("SELECT 1"))
+        db_ok = True
+    except Exception:
+        db_ok = False
+
+    commit, _, _ = _get_git_local_info(repo_dir)
+    return {
+        "status": "ok" if db_ok else "degraded",
+        "db": "connected" if db_ok else "error",
+        "db_type": "SQLite (WAL)" if DB_IS_SQLITE else "PostgreSQL",
+        "commit": commit,
+        "uptime_seconds": int(max(0, time.time() - SERVER_START_TIME)),
+        "is_termux": _is_termux_env(),
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+
+@app.get("/api/system/server-status")
+def get_system_server_status(refresh: bool = False, db: Session = Depends(get_db)):
+    repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    base_dir = _get_system_base_dir()
+    app_set = db.query(AppSettings).first()
+    cfg = _serialize_server_config(app_set, base_dir)
+    branch = cfg["server_update_branch"]
+
+    current_commit, commit_date, commit_message = _get_git_local_info(repo_dir)
+    remote_commit = _get_git_remote_commit(repo_dir, branch, current_commit, force_refresh=refresh)
     update_available = (current_commit != remote_commit) and (remote_commit != "unknown")
 
-    # 3. Watchdog Process Status
     watchdog_running = False
     try:
-        pg_out = subprocess.check_output(['pgrep', '-f', 'watchdog.sh']).decode().strip()
+        pg_out = subprocess.check_output(['pgrep', '-f', 'watchdog.sh'], timeout=2).decode().strip()
         watchdog_running = bool(pg_out)
     except Exception:
         watchdog_running = False
 
-    # 4. Port Health Checks
     def _is_port_open(port: int) -> bool:
         try:
             with socket.create_connection(('127.0.0.1', port), timeout=0.2):
@@ -6502,7 +6887,12 @@ def get_system_server_status():
         except Exception:
             return False
 
-    is_termux = os.path.exists("/data/data/com.termux") or "com.termux" in os.environ.get("PREFIX", "")
+    is_termux = _is_termux_env()
+    active_port = _clamp_int(os.environ.get("PORT", 8080), 8080, 1, 65535)
+    envelope_up = _is_port_open(8080) or _is_port_open(active_port)
+
+    update_lock_dir = os.path.join(base_dir, "pids", "update.lock")
+    updating_in_progress = os.path.exists(update_lock_dir)
 
     return {
         "status": "healthy",
@@ -6511,38 +6901,162 @@ def get_system_server_status():
         "commit_message": commit_message,
         "remote_commit": remote_commit,
         "update_available": update_available,
-        "auto_update_enabled": not os.path.exists(auto_update_flag),
+        "auto_update_enabled": cfg["server_auto_update_enabled"],
         "watchdog_running": watchdog_running,
         "is_termux": is_termux,
+        "uptime_seconds": int(max(0, time.time() - SERVER_START_TIME)),
+        "db_type": "SQLite (WAL)" if DB_IS_SQLITE else "PostgreSQL",
+        "active_port": active_port,
+        "cache_stats": cache_mgr.stats(),
         "ports": {
-            "8080_envelope": _is_port_open(8080),
+            "8080_envelope": envelope_up,
             "3000_orderbook": _is_port_open(3000),
             "5432_postgres": _is_port_open(5432),
         },
-        "server_time": datetime.datetime.now().isoformat()
+        "system": _get_system_telemetry(base_dir, is_termux),
+        "tunnel": _get_tunnel_telemetry(base_dir, cfg["server_tunnel_mode"]),
+        "update_state": {
+            "updating_in_progress": updating_in_progress,
+        },
+        "config": cfg,
+        "server_time": datetime.datetime.now().isoformat(),
+    }
+
+@app.get("/api/system/server-config")
+def get_server_config(db: Session = Depends(get_db)):
+    base_dir = _get_system_base_dir()
+    app_set = db.query(AppSettings).first()
+    return _serialize_server_config(app_set, base_dir)
+
+@app.put("/api/system/server-config")
+def update_server_config(
+    payload: Dict[str, Any] = Body(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(auth_module.get_current_active_admin)
+):
+    app_set = db.query(AppSettings).first()
+    if not app_set:
+        app_set = AppSettings()
+        db.add(app_set)
+
+    _apply_server_config_to_model(app_set, payload)
+    db.commit()
+    db.refresh(app_set)
+
+    base_dir = _get_system_base_dir()
+    os.makedirs(base_dir, exist_ok=True)
+    # Optional Named Cloudflare Tunnel token update (never returned in GET)
+    raw_token = payload.get("cloudflare_tunnel_token")
+    if isinstance(raw_token, str):
+        cleaned_tok = raw_token.strip()
+        tok_path = os.path.join(base_dir, ".cf_tunnel_token")
+        if cleaned_tok == "__CLEAR__":
+            if os.path.exists(tok_path):
+                os.remove(tok_path)
+        elif cleaned_tok and not cleaned_tok.startswith("••••"):
+            with open(tok_path, "w", encoding="utf-8") as f:
+                f.write(cleaned_tok)
+            try:
+                os.chmod(tok_path, 0o600)
+            except Exception:
+                pass
+
+    _sync_server_config_files(app_set)
+    cache_mgr.clear_prefix("system:")
+    return {
+        "success": True,
+        "message": "Server, Always-On & Performance configuration saved and synced.",
+        "config": _serialize_server_config(app_set, base_dir),
+    }
+
+@app.get("/api/system/logs")
+def get_system_logs(
+    source: str = Query("update", pattern="^(update|watchdog|envelope|restart|orderbook)$"),
+    lines: int = Query(60, ge=10, le=300),
+    current_user: User = Depends(auth_module.get_current_active_admin)
+):
+    base_dir = _get_system_base_dir()
+    file_map = {
+        "update": os.path.join(base_dir, "logs", "server_update.log"),
+        "watchdog": os.path.join(base_dir, "logs", "watchdog.log"),
+        "envelope": os.path.join(base_dir, "logs", "envelope.log"),
+        "restart": os.path.join(base_dir, "logs", "auto-restart.log"),
+        "orderbook": os.path.join(base_dir, "logs", "orderbook.log"),
+    }
+    log_path = file_map[source]
+    if not os.path.isfile(log_path):
+        return {"source": source, "exists": False, "size_kb": 0.0, "lines": []}
+    try:
+        size_kb = round(os.path.getsize(log_path) / 1024.0, 1)
+        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+            all_lines = f.readlines()
+        tail_lines = [ln.rstrip("\r\n") for ln in all_lines[-lines:]]
+        return {"source": source, "exists": True, "size_kb": size_kb, "lines": tail_lines}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Could not read log: {str(e)}")
+
+@app.post("/api/system/cache-clear")
+def clear_system_cache(
+    current_user: User = Depends(auth_module.get_current_active_admin)
+):
+    cleared = cache_mgr.clear_all()
+    collected = gc.collect()
+    return {
+        "success": True,
+        "cleared_entries": cleared,
+        "gc_collected": collected,
+        "message": f"Cleared {cleared} cached entries and freed unused memory."
+    }
+
+@app.post("/api/system/tunnel-refresh")
+def refresh_cloudflare_tunnel(
+    current_user: User = Depends(auth_module.get_current_active_admin)
+):
+    base_dir = _get_system_base_dir()
+    pids_dir = os.path.join(base_dir, "pids")
+    for fname in ["cf_backoff_envelope", "cf_backoff_order", "cf_fail_envelope", "cf_fail_order"]:
+        fp = os.path.join(pids_dir, fname)
+        if os.path.exists(fp):
+            try:
+                os.remove(fp)
+            except Exception:
+                pass
+    try:
+        subprocess.Popen("pkill -9 -f 'cloudflared tunnel'", shell=True, start_new_session=True)
+    except Exception:
+        pass
+    return {
+        "success": True,
+        "message": "Tunnel cooldown cleared and reconnect triggered. Watchdog will relink within ~15 seconds."
     }
 
 @app.post("/api/system/toggle-auto-update")
-def toggle_auto_update(payload: dict = Body(...)):
-    enabled = payload.get("enabled", True)
-    base_dir = _get_system_base_dir()
-    os.makedirs(base_dir, exist_ok=True)
-    auto_update_flag = os.path.join(base_dir, ".auto_update_disabled")
-    
-    if enabled:
-        if os.path.exists(auto_update_flag):
-            try:
-                os.remove(auto_update_flag)
-            except Exception:
-                pass
-        return {"success": True, "auto_update_enabled": True, "message": "Automatic updates every 2 minutes are now ENABLED."}
+def toggle_auto_update(
+    payload: dict = Body(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(auth_module.get_current_active_admin)
+):
+    enabled = bool(payload.get("enabled", True))
+    app_set = db.query(AppSettings).first()
+    if app_set:
+        app_set.server_auto_update_enabled = enabled
+        db.commit()
+        _sync_server_config_files(app_set)
     else:
-        try:
-            with open(auto_update_flag, "w") as f:
+        base_dir = _get_system_base_dir()
+        os.makedirs(base_dir, exist_ok=True)
+        auto_update_flag = os.path.join(base_dir, ".auto_update_disabled")
+        if enabled and os.path.exists(auto_update_flag):
+            os.remove(auto_update_flag)
+        elif not enabled:
+            with open(auto_update_flag, "w", encoding="utf-8") as f:
                 f.write(datetime.datetime.now().isoformat())
-        except Exception:
-            pass
-        return {"success": True, "auto_update_enabled": False, "message": "Automatic updates paused. Updates will only happen when manually triggered."}
+
+    return {
+        "success": True,
+        "auto_update_enabled": enabled,
+        "message": "Automatic updates are now ENABLED." if enabled else "Automatic updates paused. Manual updates only."
+    }
 
 def _run_detached_system_script(cmd: str, base_dir: str, log_filename: str) -> None:
     """Launch a detached Termux/system maintenance script with a Termux-safe log path."""
@@ -6554,7 +7068,18 @@ def _run_detached_system_script(cmd: str, base_dir: str, log_filename: str) -> N
 
 
 @app.post("/api/system/server-update")
-def trigger_server_update():
+def trigger_server_update(
+    request: Request,
+    current_user: Optional[User] = Depends(auth_module.get_optional_current_user)
+):
+    expected_secret = os.environ.get("SERVER_UPDATE_SECRET", "").strip()
+    is_admin = bool(current_user and current_user.role in ("super_admin", "admin", "owner"))
+    provided_secret = (request.headers.get("X-Update-Secret") or "").strip()
+    secret_ok = bool(expected_secret and provided_secret and hmac.compare_digest(expected_secret, provided_secret))
+
+    if expected_secret and not (is_admin or secret_ok):
+        raise HTTPException(status_code=403, detail="Unauthorized server update trigger")
+
     base_dir = _get_system_base_dir()
     repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     update_script = os.path.join(base_dir, "update.sh")
@@ -6568,17 +7093,20 @@ def trigger_server_update():
         cmd = f"cd {repo_dir} && git fetch origin main && git reset --hard origin/main"
 
     try:
+        cache_mgr.clear_prefix("system:")
         _run_detached_system_script(cmd, base_dir, "server_update.log")
         return {
             "success": True,
-            "message": "Server update initiated in background! Pulling latest GitHub code and restarting services.",
-            "estimated_restart_seconds": 8
+            "message": "Server update initiated in background! Pulling latest GitHub code with zero-downtime restart.",
+            "estimated_restart_seconds": 12
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to start update: {str(e)}")
 
 @app.post("/api/system/server-restart")
-def trigger_server_restart():
+def trigger_server_restart(
+    current_user: User = Depends(auth_module.get_current_active_admin)
+):
     base_dir = _get_system_base_dir()
     repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     candidates = [
@@ -6587,14 +7115,14 @@ def trigger_server_restart():
         os.path.join(repo_dir, "scripts", "termux", "auto-restart-30m.sh"),
     ]
     script_path = next((p for p in candidates if os.path.exists(p)), None)
-    cmd = f"bash {script_path}" if script_path else "pkill -f 'uvicorn.*main:app'"
+    cmd = f"bash {script_path} --force" if script_path else "pkill -f 'uvicorn.*main:app'"
 
     try:
         _run_detached_system_script(cmd, base_dir, "server_restart.log")
         return {
             "success": True,
             "message": "Server restart initiated. Back online in ~5 seconds.",
-            "estimated_restart_seconds": 5
+            "estimated_restart_seconds": 6
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to trigger restart: {str(e)}")
@@ -7235,6 +7763,45 @@ def download_android_apk():
 
 # --- Real-time User & Driver GPS Tracking (Only visible to Admin & Super Admin) ---
 live_user_locations: Dict[str, Dict[str, Any]] = {}
+_live_loc_lock = threading.Lock()
+_last_live_loc_persist = 0.0
+
+def _get_live_locations_file() -> str:
+    data_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+    os.makedirs(data_dir, exist_ok=True)
+    return os.path.join(data_dir, "live_user_locations.json")
+
+def _load_live_locations() -> None:
+    path = _get_live_locations_file()
+    if not os.path.isfile(path):
+        return
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        now_sec = datetime.datetime.now(datetime.timezone.utc).timestamp()
+        with _live_loc_lock:
+            for k, v in (raw or {}).items():
+                if isinstance(v, dict) and now_sec - float(v.get("timestamp", 0)) <= 1800:
+                    live_user_locations[k] = v
+    except Exception:
+        pass
+
+def _persist_live_locations(force: bool = False) -> None:
+    global _last_live_loc_persist
+    now_mono = time.monotonic()
+    if not force and (now_mono - _last_live_loc_persist) < 2.0:
+        return
+    _last_live_loc_persist = now_mono
+    try:
+        path = _get_live_locations_file()
+        tmp = path + ".tmp"
+        with _live_loc_lock:
+            snapshot = dict(live_user_locations)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(snapshot, f)
+        os.replace(tmp, path)
+    except Exception:
+        pass
 
 class LiveLocationPayload(BaseModel):
     latitude: float
@@ -7249,19 +7816,21 @@ def update_user_live_location(
     current_user: User = Depends(auth_module.get_current_user)
 ):
     """Updates user's real-time GPS location."""
-    now_dt = datetime.datetime.utcnow()
-    live_user_locations[current_user.username] = {
-        "username": current_user.username,
-        "full_name": current_user.full_name or current_user.username,
-        "role": current_user.role,
-        "latitude": req.latitude,
-        "longitude": req.longitude,
-        "accuracy": req.accuracy,
-        "battery": req.battery,
-        "speed": req.speed,
-        "updated_at": now_dt.isoformat(),
-        "timestamp": now_dt.timestamp()
-    }
+    now_dt = datetime.datetime.now(datetime.timezone.utc)
+    with _live_loc_lock:
+        live_user_locations[current_user.username] = {
+            "username": current_user.username,
+            "full_name": current_user.full_name or current_user.username,
+            "role": current_user.role,
+            "latitude": req.latitude,
+            "longitude": req.longitude,
+            "accuracy": req.accuracy,
+            "battery": req.battery,
+            "speed": req.speed,
+            "updated_at": now_dt.isoformat(),
+            "timestamp": now_dt.timestamp()
+        }
+    _persist_live_locations()
     return {"success": True, "username": current_user.username}
 
 @app.get("/api/users/live-locations")
@@ -7277,11 +7846,12 @@ def get_users_live_locations(
     now_sec = datetime.datetime.now(datetime.timezone.utc).timestamp()
     # Filter only locations received within the last 30 minutes
     active_list = []
-    for uname, loc in list(live_user_locations.items()):
-        if now_sec - loc.get("timestamp", 0) <= 1800:
-            active_list.append(loc)
-        else:
-            live_user_locations.pop(uname, None)
+    with _live_loc_lock:
+        for uname, loc in list(live_user_locations.items()):
+            if now_sec - loc.get("timestamp", 0) <= 1800:
+                active_list.append(loc)
+            else:
+                live_user_locations.pop(uname, None)
 
     return active_list
 
@@ -8533,18 +9103,21 @@ def ingest_fleet_telemetry(
 
     # Update live user locations map for legacy & user-tracking compatibility
     tracker_key = driver_name or (vehicle.vehicle_number if vehicle else "device")
-    live_user_locations[tracker_key] = {
-        "username": tracker_key,
-        "full_name": driver_name or (vehicle.vehicle_number if vehicle else "Device"),
-        "role": "driver",
-        "latitude": payload.latitude,
-        "longitude": payload.longitude,
-        "accuracy": payload.accuracy,
-        "battery": int(payload.battery) if payload.battery is not None else None,
-        "speed": speed_kmh,
-        "updated_at": now_dt.isoformat(),
-        "timestamp": now_dt.timestamp()
-    }
+    utc_now = datetime.datetime.now(datetime.timezone.utc)
+    with _live_loc_lock:
+        live_user_locations[tracker_key] = {
+            "username": tracker_key,
+            "full_name": driver_name or (vehicle.vehicle_number if vehicle else "Device"),
+            "role": "driver",
+            "latitude": payload.latitude,
+            "longitude": payload.longitude,
+            "accuracy": payload.accuracy,
+            "battery": int(payload.battery) if payload.battery is not None else None,
+            "speed": speed_kmh,
+            "updated_at": utc_now.isoformat(),
+            "timestamp": utc_now.timestamp()
+        }
+    _persist_live_locations()
 
     # Evaluate Safety Alerts
     # 1. Overspeed Alert (> 75 km/h threshold)

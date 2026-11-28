@@ -143,9 +143,10 @@ export const PrintHistory: React.FC<PrintHistoryProps> = ({ onNavigate }) => {
     return () => clearTimeout(timer);
   }, [search, statusFilter, typeFilter, dateFrom, dateTo, uniquePerDay, page, limit]);
 
-  // Real-time Auto-Sync across all user sessions every 10s
+  // Real-time Auto-Sync across all user sessions every 10s (pauses when hidden)
   useEffect(() => {
     const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       loadJobs(true);
     }, 10000);
     return () => clearInterval(interval);

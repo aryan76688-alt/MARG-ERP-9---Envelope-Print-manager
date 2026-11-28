@@ -30,7 +30,14 @@ import {
   Server,
   Terminal,
   Activity,
-  GitBranch
+  GitBranch,
+  Zap,
+  Gauge,
+  HardDrive,
+  Wifi,
+  BatteryCharging,
+  Shield,
+  RotateCcw
 } from 'lucide-react';
 import { WebhookHelpModal } from '../components/WebhookHelpModal';
 import { SenderSettings, AppSettings, DualBrainStatus } from '../types';
@@ -59,10 +66,17 @@ import {
   sendGmailPartiesList,
   GDriveBackupItem,
   fetchServerStatus,
+  saveServerConfig,
+  fetchServerLogs,
+  clearServerCache,
+  refreshServerTunnel,
+  fetchHealthLatency,
   toggleAutoUpdate,
   triggerServerUpdate,
   triggerServerRestart,
+  ServerConfig,
   ServerStatusResponse,
+  DEFAULT_REMOTE_API,
   API_BASE
 } from '../api/client';
 
@@ -168,13 +182,89 @@ export const Settings: React.FC = () => {
   const [restartingServer, setRestartingServer] = useState<boolean>(false);
   const [serverActionMsg, setServerActionMsg] = useState<{ text: string; type: 'success' | 'error' | 'info' } | null>(null);
   const [reconnectCountdown, setReconnectCountdown] = useState<number | null>(null);
+  const [reconnectPhase, setReconnectPhase] = useState<string>('');
+  const reconnectTimerRef = useRef<any>(null);
 
-  const loadServerStatus = async () => {
-    setLoadingServerStatus(true);
-    setServerActionMsg(null);
+  // Server Update, Always-On & Performance Form State
+  const [serverConfig, setServerConfig] = useState<ServerConfig>({
+    server_auto_update_enabled: true,
+    server_update_interval_minutes: 2,
+    server_update_branch: 'main',
+    server_zero_downtime_update: true,
+    server_skip_unchanged_deps: true,
+    server_recycle_mode: 'memory_or_daily',
+    server_recycle_memory_mb: 450,
+    server_recycle_time: '03:00',
+    server_tunnel_mode: 'auto',
+    has_named_tunnel_token: false,
+    server_emergency_poll_seconds: 8,
+    server_dashboard_refresh_seconds: 20,
+    server_log_max_mb: 5,
+    google_sheet_sync_interval_minutes: 5,
+  });
+  const [savingServerConfig, setSavingServerConfig] = useState<boolean>(false);
+  const [tunnelTokenInput, setTunnelTokenInput] = useState<string>('');
+  const [clientPrimaryUrl, setClientPrimaryUrl] = useState<string>(() => {
     try {
-      const status = await fetchServerStatus();
+      return localStorage.getItem('api_server_url') || DEFAULT_REMOTE_API;
+    } catch {
+      return DEFAULT_REMOTE_API;
+    }
+  });
+  const [clientFallbackUrl, setClientFallbackUrl] = useState<string>(() => {
+    try {
+      return localStorage.getItem('api_server_url_fallback') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [pingResult, setPingResult] = useState<{ ok: boolean; latencyMs: number; db?: string; commit?: string } | null>(null);
+  const [pingLoading, setPingLoading] = useState<boolean>(false);
+  const [clearingCache, setClearingCache] = useState<boolean>(false);
+  const [refreshingTunnel, setRefreshingTunnel] = useState<boolean>(false);
+  const [logSource, setLogSource] = useState<'update' | 'watchdog' | 'envelope' | 'restart' | 'orderbook'>('update');
+  const [logLines, setLogLines] = useState<string[]>([]);
+  const [logSizeKb, setLogSizeKb] = useState<number>(0);
+  const [logLoading, setLogLoading] = useState<boolean>(false);
+
+  const formatUptime = (secs?: number) => {
+    if (!secs || secs < 0) return '—';
+    const d = Math.floor(secs / 86400);
+    const h = Math.floor((secs % 86400) / 3600);
+    const m = Math.floor((secs % 3600) / 60);
+    if (d > 0) return `${d}d ${h}h ${m}m`;
+    if (h > 0) return `${h}h ${m}m`;
+    return `${m}m ${secs % 60}s`;
+  };
+
+  useEffect(() => {
+    return () => {
+      if (reconnectTimerRef.current) clearInterval(reconnectTimerRef.current);
+    };
+  }, []);
+
+  const loadServerLogs = async (src: 'update' | 'watchdog' | 'envelope' | 'restart' | 'orderbook' = logSource) => {
+    setLogLoading(true);
+    try {
+      const res = await fetchServerLogs(src, 60);
+      setLogLines(res.lines || []);
+      setLogSizeKb(res.size_kb || 0);
+    } catch (err: any) {
+      setLogLines([`Unable to load ${src} log: ${err.message || 'Admin login required'}`]);
+    } finally {
+      setLogLoading(false);
+    }
+  };
+
+  const loadServerStatus = async (forceRefresh: boolean = false) => {
+    setLoadingServerStatus(true);
+    if (forceRefresh) setServerActionMsg(null);
+    try {
+      const status = await fetchServerStatus(forceRefresh);
       setServerStatus(status);
+      if (status.config) {
+        setServerConfig(status.config);
+      }
     } catch (err: any) {
       console.warn('Failed to fetch server status:', err);
     } finally {
@@ -186,33 +276,65 @@ export const Settings: React.FC = () => {
     try {
       const res = await toggleAutoUpdate(enabled);
       setServerStatus(prev => prev ? { ...prev, auto_update_enabled: res.auto_update_enabled } : null);
+      setServerConfig(prev => ({ ...prev, server_auto_update_enabled: res.auto_update_enabled }));
       setServerActionMsg({ text: res.message, type: 'success' });
     } catch (err: any) {
       setServerActionMsg({ text: err.message || 'Failed to update setting', type: 'error' });
     }
   };
 
+  const startHealthRecoveryPolling = (previousCommit: string | undefined, actionLabel: string, onDone: () => void) => {
+    if (reconnectTimerRef.current) clearInterval(reconnectTimerRef.current);
+    let elapsed = 0;
+    const maxWait = 60;
+    setReconnectCountdown(maxWait);
+    setReconnectPhase(`${actionLabel}: waiting for background restart...`);
+
+    reconnectTimerRef.current = setInterval(async () => {
+      elapsed += 2;
+      setReconnectCountdown(Math.max(0, maxWait - elapsed));
+      if (elapsed < 4) return;
+
+      const health = await fetchHealthLatency();
+      if (health.ok) {
+        if (elapsed >= 6 || (previousCommit && health.commit && health.commit !== previousCommit)) {
+          clearInterval(reconnectTimerRef.current);
+          reconnectTimerRef.current = null;
+          setReconnectCountdown(null);
+          setReconnectPhase('');
+          onDone();
+          await loadServerStatus(true);
+          setServerActionMsg({
+            text: `Server back online (${health.latencyMs} ms, commit ${health.commit || 'latest'})!`,
+            type: 'success',
+          });
+        }
+      } else {
+        setReconnectPhase(`${actionLabel}: server restarting cleanly (${elapsed}s)...`);
+      }
+
+      if (elapsed >= maxWait) {
+        clearInterval(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+        setReconnectCountdown(null);
+        setReconnectPhase('');
+        onDone();
+        loadServerStatus(true);
+      }
+    }, 2000);
+  };
+
   const handleTriggerServerUpdate = async () => {
-    if (!confirm('🚀 Update Server Now?\n\nThis will pull the latest code and features from GitHub and restart background services. Continue?')) {
+    if (!confirm('🚀 Update Server Now?\n\nThis pulls the latest code from GitHub and performs a rolling restart while keeping PostgreSQL & tunnels online. Continue?')) {
       return;
     }
+    const prevCommit = serverStatus?.current_commit;
     setUpdatingServer(true);
-    setServerActionMsg({ text: 'Starting update from GitHub... Server will restart in a few seconds.', type: 'info' });
+    setServerActionMsg({ text: 'Starting update from GitHub... Checking health until server reloads.', type: 'info' });
     try {
       const res = await triggerServerUpdate();
-      setServerActionMsg({ text: res.message, type: 'success' });
-      let count = res.estimated_restart_seconds || 10;
-      setReconnectCountdown(count);
-      const timer = setInterval(() => {
-        count -= 1;
-        setReconnectCountdown(count);
-        if (count <= 0) {
-          clearInterval(timer);
-          setReconnectCountdown(null);
-          setUpdatingServer(false);
-          loadServerStatus();
-        }
-      }, 1000);
+      setServerActionMsg({ text: res.message, type: 'info' });
+      startHealthRecoveryPolling(prevCommit, 'GitHub Update', () => setUpdatingServer(false));
     } catch (err: any) {
       setServerActionMsg({ text: err.message || 'Failed to trigger update', type: 'error' });
       setUpdatingServer(false);
@@ -220,21 +342,96 @@ export const Settings: React.FC = () => {
   };
 
   const handleTriggerServerRestart = async () => {
-    if (!confirm('🔄 Restart Server Services?\n\nThis will gracefully restart the background web services. Continue?')) {
+    if (!confirm('🔄 Restart Web Services?\n\nThis flushes SQLite WAL / PostgreSQL checkpoints and gracefully recycles FastAPI & Order Book. Continue?')) {
       return;
     }
     setRestartingServer(true);
-    setServerActionMsg({ text: 'Restarting server services...', type: 'info' });
+    setServerActionMsg({ text: 'Checkpointing database and restarting web services...', type: 'info' });
     try {
       const res = await triggerServerRestart();
-      setServerActionMsg({ text: res.message, type: 'success' });
-      setTimeout(() => {
-        setRestartingServer(false);
-        loadServerStatus();
-      }, 6000);
+      setServerActionMsg({ text: res.message, type: 'info' });
+      startHealthRecoveryPolling(undefined, 'Service Restart', () => setRestartingServer(false));
     } catch (err: any) {
       setServerActionMsg({ text: err.message || 'Failed to restart server', type: 'error' });
       setRestartingServer(false);
+    }
+  };
+
+  const handleSaveServerConfig = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setSavingServerConfig(true);
+    setServerActionMsg(null);
+    try {
+      // Save client URL routing overrides locally + to native Android bridge if running in APK
+      const cleanPrimary = clientPrimaryUrl.trim().replace(/\/+$/, '');
+      const cleanFallback = clientFallbackUrl.trim().replace(/\/+$/, '');
+      if (cleanPrimary && cleanPrimary !== DEFAULT_REMOTE_API) {
+        localStorage.setItem('api_server_url', cleanPrimary);
+      } else {
+        localStorage.removeItem('api_server_url');
+      }
+      if (cleanFallback) {
+        localStorage.setItem('api_server_url_fallback', cleanFallback);
+      } else {
+        localStorage.removeItem('api_server_url_fallback');
+      }
+      if ((window as any).AndroidBridge && typeof (window as any).AndroidBridge.setBackendServerUrl === 'function') {
+        (window as any).AndroidBridge.setBackendServerUrl(cleanPrimary || DEFAULT_REMOTE_API);
+      }
+
+      const payload: Partial<ServerConfig> & { cloudflare_tunnel_token?: string } = {
+        ...serverConfig,
+      };
+      if (tunnelTokenInput.trim()) {
+        payload.cloudflare_tunnel_token = tunnelTokenInput.trim();
+      }
+
+      const res = await saveServerConfig(payload);
+      setServerConfig(res.config);
+      setTunnelTokenInput('');
+      setServerStatus(prev => prev ? { ...prev, auto_update_enabled: res.config.server_auto_update_enabled, config: res.config } : prev);
+      setServerActionMsg({ text: res.message, type: 'success' });
+    } catch (err: any) {
+      setServerActionMsg({ text: err.message || 'Failed to save server configuration', type: 'error' });
+    } finally {
+      setSavingServerConfig(false);
+    }
+  };
+
+  const handleTestServerPing = async () => {
+    setPingLoading(true);
+    try {
+      const target = clientPrimaryUrl.trim() || undefined;
+      const res = await fetchHealthLatency(target);
+      setPingResult(res);
+    } finally {
+      setPingLoading(false);
+    }
+  };
+
+  const handleClearServerCache = async () => {
+    setClearingCache(true);
+    try {
+      const res = await clearServerCache();
+      setServerActionMsg({ text: res.message, type: 'success' });
+      loadServerStatus(false);
+    } catch (err: any) {
+      setServerActionMsg({ text: err.message || 'Failed to clear cache', type: 'error' });
+    } finally {
+      setClearingCache(false);
+    }
+  };
+
+  const handleRefreshTunnel = async () => {
+    setRefreshingTunnel(true);
+    try {
+      const res = await refreshServerTunnel();
+      setServerActionMsg({ text: res.message, type: 'info' });
+      setTimeout(() => loadServerStatus(false), 6000);
+    } catch (err: any) {
+      setServerActionMsg({ text: err.message || 'Failed to refresh tunnel', type: 'error' });
+    } finally {
+      setRefreshingTunnel(false);
     }
   };
 
@@ -699,7 +896,8 @@ export const Settings: React.FC = () => {
 
   useEffect(() => {
     if (activeTab === 'server') {
-      loadServerStatus();
+      loadServerStatus(false);
+      loadServerLogs(logSource);
     }
   }, [activeTab]);
 
@@ -2072,14 +2270,14 @@ export const Settings: React.FC = () => {
         {/* TAB 8: SERVER & AUTO-UPDATE */}
         {activeTab === 'server' && (
           <div className="space-y-6">
-            {/* Reconnection Countdown Banner */}
+            {/* Live Health-Polling Recovery Banner */}
             {reconnectCountdown !== null && (
               <div className="p-4 rounded-xl bg-blue-50 border border-blue-200 text-blue-900 flex items-center justify-between animate-pulse">
                 <div className="flex items-center gap-3">
                   <RefreshCw className="w-5 h-5 text-blue-600 animate-spin" />
                   <div>
-                    <div className="font-black text-sm">Server is updating and restarting in background...</div>
-                    <div className="text-xs text-blue-700">Reconnecting automatically in {reconnectCountdown} seconds...</div>
+                    <div className="font-black text-sm">{reconnectPhase || 'Server is updating and restarting in background...'}</div>
+                    <div className="text-xs text-blue-700">Polling /api/health automatically (timeout in {reconnectCountdown}s)...</div>
                   </div>
                 </div>
               </div>
@@ -2093,13 +2291,13 @@ export const Settings: React.FC = () => {
                   ? 'bg-red-50 border-red-200 text-red-900'
                   : 'bg-blue-50 border-blue-200 text-blue-900'
               }`}>
-                {serverActionMsg.type === 'success' ? <CheckCircle2 className="w-4 h-4 text-emerald-600" /> : <AlertCircle className="w-4 h-4 text-red-600" />}
+                {serverActionMsg.type === 'success' ? <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" /> : <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />}
                 <span>{serverActionMsg.text}</span>
               </div>
             )}
 
-            {/* Live Status Cards */}
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            {/* Live Status & Device Telemetry Cards */}
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
               {/* Current Version */}
               <div className="p-4 rounded-xl bg-slate-900 text-white shadow-sm space-y-2">
                 <div className="flex items-center justify-between">
@@ -2111,8 +2309,9 @@ export const Settings: React.FC = () => {
                 <div className="text-xs text-slate-300 font-medium truncate" title={serverStatus?.commit_message}>
                   {serverStatus?.commit_message || 'Loading details...'}
                 </div>
-                <div className="text-[10px] text-slate-500">
-                  Updated {serverStatus?.commit_date || 'recently'}
+                <div className="text-[10px] text-slate-400 flex items-center justify-between">
+                  <span>Updated {serverStatus?.commit_date || 'recently'}</span>
+                  <span className="font-mono text-emerald-400">Up: {formatUptime(serverStatus?.uptime_seconds)}</span>
                 </div>
               </div>
 
@@ -2125,7 +2324,7 @@ export const Settings: React.FC = () => {
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] font-black tracking-wider uppercase flex items-center gap-1.5">
                     <GitBranch className="w-3.5 h-3.5" />
-                    GitHub Remote
+                    GitHub ({serverConfig.server_update_branch || 'main'})
                   </span>
                   <span className={`px-2 py-0.5 rounded text-[10px] font-black uppercase ${
                     serverStatus?.update_available ? 'bg-amber-500 text-white animate-pulse' : 'bg-emerald-600 text-white'
@@ -2137,7 +2336,7 @@ export const Settings: React.FC = () => {
                   {serverStatus?.update_available ? (
                     <span className="text-amber-800">New code available on GitHub!</span>
                   ) : (
-                    <span className="text-emerald-800">Server matches origin/main</span>
+                    <span className="text-emerald-800">Server matches origin/{serverConfig.server_update_branch || 'main'}</span>
                   )}
                 </div>
                 <div className="text-[10px] opacity-75 font-mono">
@@ -2145,7 +2344,7 @@ export const Settings: React.FC = () => {
                 </div>
               </div>
 
-              {/* Watchdog Auto-Healer */}
+              {/* Watchdog & Tunnel Status */}
               <div className="p-4 rounded-xl bg-white border border-slate-200 shadow-sm space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] font-black tracking-wider text-slate-500 uppercase flex items-center gap-1.5">
@@ -2159,15 +2358,47 @@ export const Settings: React.FC = () => {
                   </span>
                 </div>
                 <div className="text-xs font-bold text-slate-800">
-                  Auto-Healer & Keep-Alive
+                  {serverStatus?.tunnel?.active_type === 'named_tunnel'
+                    ? 'Named Tunnel (Zero 429)'
+                    : serverStatus?.tunnel?.cloudflared_running
+                    ? 'Quick Tunnel Active'
+                    : 'Local / Direct Mode'}
                 </div>
                 <div className="text-[10px] text-slate-500">
-                  Android CPU wake-lock + tunnel healer
+                  {serverStatus?.is_termux ? 'Termux Wake-Lock + Tunnel Healer' : 'Host Server Runtime'}
+                </div>
+              </div>
+
+              {/* Server Resources & Battery */}
+              <div className="p-4 rounded-xl bg-white border border-slate-200 shadow-sm space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-black tracking-wider text-slate-500 uppercase flex items-center gap-1.5">
+                    <Gauge className="w-3.5 h-3.5 text-indigo-600" />
+                    Performance & RAM
+                  </span>
+                  <span className="px-2 py-0.5 rounded text-[10px] font-black bg-indigo-50 text-indigo-700 font-mono">
+                    {serverStatus?.db_type || 'DB'}
+                  </span>
+                </div>
+                <div className="text-xs font-bold text-slate-800 flex items-center justify-between">
+                  <span>API RSS: {serverStatus?.system?.memory_rss_mb ?? '—'} MB</span>
+                  <span className="text-slate-500 font-mono">Disk Free: {serverStatus?.system?.disk_free_gb ?? '—'} GB</span>
+                </div>
+                <div className="text-[10px] text-slate-500 flex items-center justify-between">
+                  <span>
+                    CPU Load: {serverStatus?.system?.cpu_load_1m ?? '—'} • Cache: {serverStatus?.cache_stats?.entries ?? 0} keys
+                  </span>
+                  {serverStatus?.system?.battery_pct != null && (
+                    <span className="inline-flex items-center gap-0.5 font-bold text-emerald-700">
+                      <BatteryCharging className="w-3 h-3" />
+                      {serverStatus.system.battery_pct}%
+                    </span>
+                  )}
                 </div>
               </div>
             </div>
 
-            {/* Auto-Update Control Card */}
+            {/* Auto-Update Quick Toggle + On-Demand Actions */}
             <div className="p-5 rounded-xl border border-slate-200 bg-white shadow-sm space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="space-y-1">
@@ -2176,15 +2407,17 @@ export const Settings: React.FC = () => {
                     <span>Automatic Updates from GitHub (સ્વચાલિત અપડેટ)</span>
                   </div>
                   <p className="text-xs text-slate-500 max-w-xl">
-                    When enabled, the Termux background watchdog checks GitHub every 2 minutes. Whenever new features are committed to GitHub, the server automatically updates itself and reloads with ZERO manual intervention.
+                    When enabled, the Termux watchdog checks GitHub every {serverConfig.server_update_interval_minutes} min on branch <code className="font-mono font-bold text-slate-700">{serverConfig.server_update_branch}</code> and applies rolling updates without killing PostgreSQL or Cloudflare tunnels.
                   </p>
                 </div>
 
-                {/* Toggle Switch */}
                 <button
                   type="button"
+                  role="switch"
+                  aria-checked={Boolean(serverStatus?.auto_update_enabled)}
+                  aria-label="Toggle automatic GitHub updates"
                   onClick={() => handleToggleAutoUpdate(!serverStatus?.auto_update_enabled)}
-                  className={`relative inline-flex h-7 w-14 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+                  className={`relative inline-flex h-7 w-14 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-blue-500 ${
                     serverStatus?.auto_update_enabled ? 'bg-emerald-600' : 'bg-slate-300'
                   }`}
                 >
@@ -2196,25 +2429,12 @@ export const Settings: React.FC = () => {
                 </button>
               </div>
 
-              <div className="flex items-center gap-2 pt-2 border-t border-slate-100">
-                <span className={`w-2.5 h-2.5 rounded-full ${serverStatus?.auto_update_enabled ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'}`} />
-                <span className="text-xs font-bold text-slate-700">
-                  {serverStatus?.auto_update_enabled 
-                    ? 'Auto-Update is ENABLED: Any new feature pushed to GitHub will auto-deploy within 2 minutes.' 
-                    : 'Auto-Update is PAUSED: Server will only update when you click "Update Server Now" or run termux command.'}
-                </span>
-              </div>
-            </div>
-
-            {/* On-Demand Actions */}
-            <div className="p-5 rounded-xl border border-slate-200 bg-white shadow-sm space-y-4">
-              <div className="font-black text-slate-900 text-sm">On-Demand Server Actions</div>
-              <div className="flex flex-wrap gap-3">
+              <div className="flex flex-wrap items-center gap-2.5 pt-3 border-t border-slate-100">
                 <button
                   type="button"
-                  onClick={loadServerStatus}
+                  onClick={() => loadServerStatus(true)}
                   disabled={loadingServerStatus}
-                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 font-extrabold text-xs transition-all disabled:opacity-50"
+                  className="inline-flex items-center gap-2 px-4 py-2.5 min-h-[44px] rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 font-extrabold text-xs transition-all disabled:opacity-50"
                 >
                   <RefreshCw className={`w-4 h-4 ${loadingServerStatus ? 'animate-spin' : ''}`} />
                   <span>{loadingServerStatus ? 'Checking GitHub...' : 'Check for Updates'}</span>
@@ -2224,7 +2444,7 @@ export const Settings: React.FC = () => {
                   type="button"
                   onClick={handleTriggerServerUpdate}
                   disabled={updatingServer}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-extrabold text-xs shadow-md shadow-blue-600/20 transition-all disabled:opacity-50"
+                  className="inline-flex items-center gap-2 px-5 py-2.5 min-h-[44px] rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-extrabold text-xs shadow-md shadow-blue-600/20 transition-all disabled:opacity-50"
                 >
                   <Sparkles className="w-4 h-4" />
                   <span>{updatingServer ? 'Updating Server...' : '🚀 Update Server Now'}</span>
@@ -2234,25 +2454,328 @@ export const Settings: React.FC = () => {
                   type="button"
                   onClick={handleTriggerServerRestart}
                   disabled={restartingServer}
-                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-extrabold text-xs shadow-md shadow-amber-600/20 transition-all disabled:opacity-50"
+                  className="inline-flex items-center gap-2 px-4 py-2.5 min-h-[44px] rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-extrabold text-xs shadow-md shadow-amber-600/20 transition-all disabled:opacity-50"
                 >
-                  <RefreshCw className={`w-4 h-4 ${restartingServer ? 'animate-spin' : ''}`} />
-                  <span>{restartingServer ? 'Restarting...' : '🔄 Restart All Services'}</span>
+                  <RotateCcw className={`w-4 h-4 ${restartingServer ? 'animate-spin' : ''}`} />
+                  <span>{restartingServer ? 'Restarting...' : '🔄 Restart Web Services'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleClearServerCache}
+                  disabled={clearingCache}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 min-h-[44px] rounded-lg bg-purple-50 hover:bg-purple-100 text-purple-900 border border-purple-200 font-extrabold text-xs transition-all disabled:opacity-50"
+                >
+                  <Zap className="w-4 h-4 text-purple-600" />
+                  <span>{clearingCache ? 'Clearing...' : '🧹 Clear Cache & GC'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleRefreshTunnel}
+                  disabled={refreshingTunnel}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 min-h-[44px] rounded-lg bg-teal-50 hover:bg-teal-100 text-teal-900 border border-teal-200 font-extrabold text-xs transition-all disabled:opacity-50"
+                >
+                  <Wifi className="w-4 h-4 text-teal-600" />
+                  <span>{refreshingTunnel ? 'Refreshing...' : '🌐 Reconnect Tunnel'}</span>
                 </button>
               </div>
             </div>
 
-            {/* Active Network Ports */}
+            {/* Interactive Form: Server Update, Always-On & Performance Configuration */}
+            <div className="p-5 rounded-2xl border-2 border-indigo-200 bg-gradient-to-br from-slate-50 via-white to-indigo-50/40 shadow-sm space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-indigo-100 pb-3">
+                <div>
+                  <h4 className="font-black text-slate-900 text-sm flex items-center gap-2">
+                    <Sliders className="w-4 h-4 text-indigo-600" />
+                    <span>Server Update, Always-On & Performance Form</span>
+                  </h4>
+                  <p className="text-[11px] text-slate-500 font-medium">
+                    Synced automatically to the database and Termux runtime config (<code className="font-mono">~/shreeji/server_config.env</code>).
+                  </p>
+                </div>
+                {!canEditBackup && (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-100 text-amber-800 text-[11px] font-bold">
+                    <Lock className="w-3.5 h-3.5" />
+                    Admin / Owner Only
+                  </span>
+                )}
+              </div>
+
+              {/* Section 1: Server Update & Deployment Policy */}
+              <div className="space-y-3">
+                <div className="text-xs font-black uppercase tracking-wider text-indigo-900 flex items-center gap-1.5">
+                  <GitBranch className="w-3.5 h-3.5" />
+                  <span>1. Update & Rolling Deploy Policy</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">Git Branch</label>
+                    <input
+                      type="text"
+                      disabled={!canEditBackup}
+                      value={serverConfig.server_update_branch}
+                      onChange={(e) => setServerConfig({ ...serverConfig, server_update_branch: e.target.value })}
+                      placeholder="main"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 font-mono font-bold bg-white disabled:bg-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">Auto-Check Interval</label>
+                    <select
+                      disabled={!canEditBackup}
+                      value={serverConfig.server_update_interval_minutes}
+                      onChange={(e) => setServerConfig({ ...serverConfig, server_update_interval_minutes: Number(e.target.value) })}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 font-bold bg-white disabled:bg-slate-100"
+                    >
+                      <option value={1}>Every 1 minute</option>
+                      <option value={2}>Every 2 minutes (Default)</option>
+                      <option value={5}>Every 5 minutes</option>
+                      <option value={15}>Every 15 minutes</option>
+                    </select>
+                  </div>
+                  <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 bg-white cursor-pointer">
+                    <input
+                      type="checkbox"
+                      disabled={!canEditBackup}
+                      checked={serverConfig.server_zero_downtime_update}
+                      onChange={(e) => setServerConfig({ ...serverConfig, server_zero_downtime_update: e.target.checked })}
+                      className="mt-0.5 w-4 h-4 text-indigo-600 rounded border-slate-300"
+                    />
+                    <div>
+                      <div className="font-bold text-slate-800">Zero-Downtime Update</div>
+                      <div className="text-[10px] text-slate-500">Keep PostgreSQL & Cloudflare tunnels running during updates</div>
+                    </div>
+                  </label>
+                  <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 bg-white cursor-pointer">
+                    <input
+                      type="checkbox"
+                      disabled={!canEditBackup}
+                      checked={serverConfig.server_skip_unchanged_deps}
+                      onChange={(e) => setServerConfig({ ...serverConfig, server_skip_unchanged_deps: e.target.checked })}
+                      className="mt-0.5 w-4 h-4 text-indigo-600 rounded border-slate-300"
+                    />
+                    <div>
+                      <div className="font-bold text-slate-800">Skip Unchanged Deps</div>
+                      <div className="text-[10px] text-slate-500">Bypass pip/npm install if lockfile hash is unchanged</div>
+                    </div>
+                  </label>
+                </div>
+              </div>
+
+              {/* Section 2: Always-On 24/7 & Memory Recycle Policy */}
+              <div className="space-y-3 pt-3 border-t border-indigo-100/70">
+                <div className="text-xs font-black uppercase tracking-wider text-emerald-900 flex items-center gap-1.5">
+                  <Shield className="w-3.5 h-3.5" />
+                  <span>2. Always-On 24/7 & Memory Recycle Policy</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">Memory Recycle Mode</label>
+                    <select
+                      disabled={!canEditBackup}
+                      value={serverConfig.server_recycle_mode}
+                      onChange={(e) => setServerConfig({ ...serverConfig, server_recycle_mode: e.target.value })}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 font-bold bg-white disabled:bg-slate-100"
+                    >
+                      <option value="memory_or_daily">Smart (RAM &gt; Threshold or Daily)</option>
+                      <option value="daily_3am">Daily Quiet Window Only</option>
+                      <option value="every_6h">Every 6 Hours</option>
+                      <option value="every_2h">Every 2 Hours</option>
+                      <option value="every_30m">Every 30 Minutes (Legacy)</option>
+                      <option value="off">Off (Never Auto-Recycle)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">RAM Threshold (MB)</label>
+                    <input
+                      type="number"
+                      min={150}
+                      max={4096}
+                      disabled={!canEditBackup}
+                      value={serverConfig.server_recycle_memory_mb}
+                      onChange={(e) => setServerConfig({ ...serverConfig, server_recycle_memory_mb: Number(e.target.value) })}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 font-mono font-bold bg-white disabled:bg-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">Daily Quiet Window</label>
+                    <input
+                      type="time"
+                      disabled={!canEditBackup}
+                      value={serverConfig.server_recycle_time}
+                      onChange={(e) => setServerConfig({ ...serverConfig, server_recycle_time: e.target.value })}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 font-mono font-bold bg-white disabled:bg-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">Max Log File Size (MB)</label>
+                    <select
+                      disabled={!canEditBackup}
+                      value={serverConfig.server_log_max_mb}
+                      onChange={(e) => setServerConfig({ ...serverConfig, server_log_max_mb: Number(e.target.value) })}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 font-bold bg-white disabled:bg-slate-100"
+                    >
+                      <option value={2}>2 MB</option>
+                      <option value={5}>5 MB (Recommended)</option>
+                      <option value={10}>10 MB</option>
+                      <option value={25}>25 MB</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              {/* Section 3: Performance & Background Polling Tuning */}
+              <div className="space-y-3 pt-3 border-t border-indigo-100/70">
+                <div className="text-xs font-black uppercase tracking-wider text-blue-900 flex items-center gap-1.5">
+                  <Zap className="w-3.5 h-3.5" />
+                  <span>3. Performance & Polling Intervals</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">Google Sheets Sync (min)</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={60}
+                      disabled={!canEditBackup}
+                      value={serverConfig.google_sheet_sync_interval_minutes}
+                      onChange={(e) => setServerConfig({ ...serverConfig, google_sheet_sync_interval_minutes: Number(e.target.value) })}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 font-mono font-bold bg-white disabled:bg-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">Emergency Call Poll (sec)</label>
+                    <input
+                      type="number"
+                      min={3}
+                      max={60}
+                      disabled={!canEditBackup}
+                      value={serverConfig.server_emergency_poll_seconds}
+                      onChange={(e) => setServerConfig({ ...serverConfig, server_emergency_poll_seconds: Number(e.target.value) })}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 font-mono font-bold bg-white disabled:bg-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">Dashboard Refresh (sec)</label>
+                    <input
+                      type="number"
+                      min={10}
+                      max={300}
+                      disabled={!canEditBackup}
+                      value={serverConfig.server_dashboard_refresh_seconds}
+                      onChange={(e) => setServerConfig({ ...serverConfig, server_dashboard_refresh_seconds: Number(e.target.value) })}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 font-mono font-bold bg-white disabled:bg-slate-100"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Section 4: Cloudflare Tunnel & Client Connection Endpoints */}
+              <div className="space-y-3 pt-3 border-t border-indigo-100/70">
+                <div className="text-xs font-black uppercase tracking-wider text-teal-900 flex items-center gap-1.5">
+                  <Wifi className="w-3.5 h-3.5" />
+                  <span>4. Cloudflare Tunnel & Client API Endpoints</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">Cloudflare Tunnel Mode</label>
+                    <select
+                      disabled={!canEditBackup}
+                      value={serverConfig.server_tunnel_mode}
+                      onChange={(e) => setServerConfig({ ...serverConfig, server_tunnel_mode: e.target.value })}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 font-bold bg-white disabled:bg-slate-100"
+                    >
+                      <option value="auto">Auto (Named Tunnel if token set, else Quick Tunnel)</option>
+                      <option value="named_tunnel">Named Tunnel (Zero 429 Bans)</option>
+                      <option value="quick_tunnel">Quick Tunnel (trycloudflare.com + Worker Sync)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">
+                      Named Tunnel Token {serverConfig.has_named_tunnel_token ? '✅ Configured' : '(Optional)'}
+                    </label>
+                    <input
+                      type="password"
+                      disabled={!canEditBackup}
+                      value={tunnelTokenInput}
+                      onChange={(e) => setTunnelTokenInput(e.target.value)}
+                      placeholder={serverConfig.has_named_tunnel_token ? '•••••••• (leave blank to keep existing)' : 'Paste Cloudflare Zero Trust Tunnel token'}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 font-mono bg-white disabled:bg-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">Primary API Server URL (This Device)</label>
+                    <input
+                      type="url"
+                      value={clientPrimaryUrl}
+                      onChange={(e) => setClientPrimaryUrl(e.target.value)}
+                      placeholder={DEFAULT_REMOTE_API}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 font-mono bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">Office Wi-Fi LAN Fallback URL (Optional)</label>
+                    <input
+                      type="url"
+                      value={clientFallbackUrl}
+                      onChange={(e) => setClientFallbackUrl(e.target.value)}
+                      placeholder="e.g. http://192.168.1.10:8080"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 font-mono bg-white"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleTestServerPing}
+                      disabled={pingLoading}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[44px] rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-slate-800 font-bold text-xs"
+                    >
+                      <Activity className={`w-3.5 h-3.5 text-teal-600 ${pingLoading ? 'animate-spin' : ''}`} />
+                      <span>{pingLoading ? 'Pinging...' : 'Test Latency (/api/health)'}</span>
+                    </button>
+                    {pingResult && (
+                      <span className={`px-2.5 py-1 rounded-lg text-[11px] font-bold ${
+                        pingResult.ok ? 'bg-emerald-100 text-emerald-800' : 'bg-red-100 text-red-800'
+                      }`}>
+                        {pingResult.ok
+                          ? `Online • ${pingResult.latencyMs} ms • ${pingResult.db || 'ok'} (${pingResult.commit || 'head'})`
+                          : `Unreachable (${pingResult.latencyMs} ms)`}
+                      </span>
+                    )}
+                  </div>
+
+                  {canEditBackup && (
+                    <button
+                      type="button"
+                      onClick={() => handleSaveServerConfig()}
+                      disabled={savingServerConfig}
+                      className="inline-flex items-center gap-2 px-5 py-2.5 min-h-[44px] rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-extrabold text-xs shadow-md shadow-indigo-600/20 transition-all disabled:opacity-50"
+                    >
+                      <Save className="w-4 h-4" />
+                      <span>{savingServerConfig ? 'Saving & Syncing...' : '💾 Save Server & Performance Config'}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Active Network Ports & Tunnel Diagnostics */}
             <div className="p-5 rounded-xl border border-slate-200 bg-white shadow-sm space-y-3">
               <div className="font-black text-slate-900 text-sm flex items-center gap-2">
                 <Server className="w-4 h-4 text-indigo-600" />
-                <span>Service & Port Health Status</span>
+                <span>Service, Port & Tunnel Health Status</span>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
                 <div className="p-3 rounded-lg border border-slate-100 bg-slate-50 flex items-center justify-between">
-                  <div className="text-xs font-bold text-slate-700">MARG Envelope Manager</div>
-                  <span className="text-[11px] font-black px-2 py-0.5 rounded bg-emerald-100 text-emerald-800">
-                    Port 8080 : ONLINE
+                  <div className="text-xs font-bold text-slate-700">Envelope Manager</div>
+                  <span className={`text-[11px] font-black px-2 py-0.5 rounded ${
+                    serverStatus?.ports?.['8080_envelope'] ? 'bg-emerald-100 text-emerald-800' : 'bg-red-100 text-red-800'
+                  }`}>
+                    Port {serverStatus?.active_port || 8080} : {serverStatus?.ports?.['8080_envelope'] ? 'ONLINE' : 'OFFLINE'}
                   </span>
                 </div>
                 <div className="p-3 rounded-lg border border-slate-100 bg-slate-50 flex items-center justify-between">
@@ -2264,14 +2787,71 @@ export const Settings: React.FC = () => {
                   </span>
                 </div>
                 <div className="p-3 rounded-lg border border-slate-100 bg-slate-50 flex items-center justify-between">
-                  <div className="text-xs font-bold text-slate-700">PostgreSQL Database</div>
+                  <div className="text-xs font-bold text-slate-700">Database Engine</div>
                   <span className={`text-[11px] font-black px-2 py-0.5 rounded ${
-                    serverStatus?.ports?.['5432_postgres'] ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600'
+                    serverStatus?.ports?.['5432_postgres'] ? 'bg-emerald-100 text-emerald-800' : 'bg-blue-100 text-blue-800'
                   }`}>
-                    Port 5432 : {serverStatus?.ports?.['5432_postgres'] ? 'ONLINE' : 'LOCAL DB'}
+                    {serverStatus?.db_type || (serverStatus?.ports?.['5432_postgres'] ? 'PostgreSQL' : 'SQLite WAL')}
+                  </span>
+                </div>
+                <div className="p-3 rounded-lg border border-slate-100 bg-slate-50 flex items-center justify-between">
+                  <div className="text-xs font-bold text-slate-700">Cloudflare Tunnel</div>
+                  <span className={`text-[11px] font-black px-2 py-0.5 rounded ${
+                    serverStatus?.tunnel?.cloudflared_running ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600'
+                  }`}>
+                    {serverStatus?.tunnel?.cloudflared_running
+                      ? (serverStatus.tunnel.active_type === 'named_tunnel' ? 'NAMED' : 'QUICK')
+                      : 'OFFLINE'}
                   </span>
                 </div>
               </div>
+              {serverStatus?.tunnel?.envelope_tunnel_url && (
+                <div className="text-[11px] text-slate-600 font-mono truncate pt-1">
+                  Active Quick Tunnel: <span className="font-bold text-indigo-700">{serverStatus.tunnel.envelope_tunnel_url}</span>
+                  {(serverStatus.tunnel.envelope_backoff_seconds || 0) > 0 && (
+                    <span className="ml-2 text-amber-700 font-bold">(429 backoff: {serverStatus.tunnel.envelope_backoff_seconds}s)</span>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Live Server Logs Viewer */}
+            <div className="p-5 rounded-xl border border-slate-200 bg-slate-950 text-slate-100 shadow-sm space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-black text-sm flex items-center gap-2">
+                  <HardDrive className="w-4 h-4 text-blue-400" />
+                  <span>Live Server & Watchdog Logs</span>
+                  {logSizeKb > 0 && <span className="text-[10px] font-mono text-slate-400">({logSizeKb} KB)</span>}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(['update', 'watchdog', 'envelope', 'restart', 'orderbook'] as const).map((src) => (
+                    <button
+                      key={src}
+                      type="button"
+                      onClick={() => {
+                        setLogSource(src);
+                        loadServerLogs(src);
+                      }}
+                      className={`px-2.5 py-1 rounded text-[11px] font-bold uppercase ${
+                        logSource === src ? 'bg-blue-600 text-white' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                      }`}
+                    >
+                      {src}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => loadServerLogs(logSource)}
+                    disabled={logLoading}
+                    className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold"
+                  >
+                    {logLoading ? 'Loading...' : 'Refresh'}
+                  </button>
+                </div>
+              </div>
+              <pre className="p-3 rounded-lg bg-slate-900 border border-slate-800 text-[11px] font-mono text-emerald-300 max-h-56 overflow-y-auto whitespace-pre-wrap">
+                {logLines.length > 0 ? logLines.join('\n') : 'No log output available yet.'}
+              </pre>
             </div>
 
             {/* Terminal Reference Card */}
@@ -2286,11 +2866,11 @@ export const Settings: React.FC = () => {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs font-mono">
                 <div className="p-2.5 rounded bg-slate-800/80 border border-slate-700">
                   <div className="text-emerald-400 font-bold">bash ~/shreeji/update.sh</div>
-                  <div className="text-[11px] text-slate-400 font-sans mt-0.5">Pulls latest code & restarts cleanly</div>
+                  <div className="text-[11px] text-slate-400 font-sans mt-0.5">Pulls latest code &amp; performs rolling restart</div>
                 </div>
                 <div className="p-2.5 rounded bg-slate-800/80 border border-slate-700">
                   <div className="text-emerald-400 font-bold">bash ~/shreeji/status.sh</div>
-                  <div className="text-[11px] text-slate-400 font-sans mt-0.5">Displays URLs, tunnels & running ports</div>
+                  <div className="text-[11px] text-slate-400 font-sans mt-0.5">Displays URLs, RAM, tunnels &amp; running ports</div>
                 </div>
                 <div className="p-2.5 rounded bg-slate-800/80 border border-slate-700">
                   <div className="text-emerald-400 font-bold">bash ~/shreeji/start-all.sh</div>

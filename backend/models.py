@@ -140,6 +140,20 @@ class AppSettings(Base):
     gdrive_backup_folder = Column(String(200), default="Shreeji_Healthcare_Backups")
     gdrive_notify_email = Column(String(255), default="shreejiseven@gmail.com")
 
+    # Server Update, Always-On & Performance Configuration
+    server_auto_update_enabled = Column(Boolean, default=True)
+    server_update_interval_minutes = Column(Integer, default=2)
+    server_update_branch = Column(String(50), default="main")
+    server_zero_downtime_update = Column(Boolean, default=True)
+    server_skip_unchanged_deps = Column(Boolean, default=True)
+    server_recycle_mode = Column(String(30), default="memory_or_daily") # off, memory_or_daily, every_30m, every_2h, every_6h, daily_3am
+    server_recycle_memory_mb = Column(Integer, default=450)
+    server_recycle_time = Column(String(10), default="03:00")
+    server_tunnel_mode = Column(String(30), default="auto") # auto, named_tunnel, quick_tunnel
+    server_emergency_poll_seconds = Column(Integer, default=8)
+    server_dashboard_refresh_seconds = Column(Integer, default=20)
+    server_log_max_mb = Column(Integer, default=5)
+
     updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)
 
 

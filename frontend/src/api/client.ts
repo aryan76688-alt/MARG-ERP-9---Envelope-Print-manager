@@ -75,8 +75,30 @@ async function fetchApi(url: string, options: RequestInit = {}) {
   if (token) {
     headers['Authorization'] = `Bearer ${token}`;
   }
+
+  const tryFallback = async (origErr: any) => {
+    try {
+      const fallbackBase = (typeof localStorage !== 'undefined' && localStorage.getItem('api_server_url_fallback')) || '';
+      const apiIdx = url.indexOf('/api');
+      if (fallbackBase.trim() && apiIdx !== -1) {
+        const cleanFb = fallbackBase.trim().replace(/\/+$/, '');
+        const fbUrl = `${cleanFb}${url.slice(apiIdx)}`;
+        if (fbUrl !== url) {
+          const fbRes = await fetch(fbUrl, { ...options, headers });
+          return fbRes;
+        }
+      }
+    } catch {}
+    if (origErr) throw origErr;
+    return null;
+  };
+
   try {
     const res = await fetch(url, { ...options, headers });
+    if (res.status === 502 || res.status === 530) {
+      const fbRes = await tryFallback(null);
+      if (fbRes) return fbRes;
+    }
     if (res.status === 401) {
       console.warn('[Auth] Received 401 from server, retaining local session for offline resilience.');
     }
@@ -84,6 +106,10 @@ async function fetchApi(url: string, options: RequestInit = {}) {
   } catch (err: any) {
     const isFetchErr = err?.name === 'TypeError' || err?.message?.toLowerCase().includes('fetch');
     if (isFetchErr) {
+      try {
+        const fbRes = await tryFallback(null);
+        if (fbRes) return fbRes;
+      } catch {}
       const activeServer = localStorage.getItem('api_server_url') || (isLocalAsset ? DEFAULT_REMOTE_API : (typeof window !== 'undefined' ? window.location.origin : 'server'));
       throw new Error(`Cannot connect to backend server (${activeServer}). Please ensure your Termux server is running on port 8080.`);
     }
@@ -514,6 +540,24 @@ export async function saveSettings(payload: { sender?: SenderSettings; app?: Par
   if (!res.ok) throw new Error('Failed to save settings to server');
 }
 
+export interface ServerConfig {
+  server_auto_update_enabled: boolean;
+  server_update_interval_minutes: number;
+  server_update_branch: string;
+  server_zero_downtime_update: boolean;
+  server_skip_unchanged_deps: boolean;
+  server_recycle_mode: 'off' | 'memory_or_daily' | 'every_30m' | 'every_2h' | 'every_6h' | 'daily_3am' | string;
+  server_recycle_memory_mb: number;
+  server_recycle_time: string;
+  server_tunnel_mode: 'auto' | 'named_tunnel' | 'quick_tunnel' | string;
+  has_named_tunnel_token?: boolean;
+  server_emergency_poll_seconds: number;
+  server_dashboard_refresh_seconds: number;
+  server_log_max_mb: number;
+  google_sheet_sync_interval_minutes: number;
+  has_update_secret?: boolean;
+}
+
 export interface ServerStatusResponse {
   status: string;
   current_commit: string;
@@ -524,18 +568,129 @@ export interface ServerStatusResponse {
   auto_update_enabled: boolean;
   watchdog_running: boolean;
   is_termux: boolean;
+  uptime_seconds?: number;
+  db_type?: string;
+  active_port?: number;
+  cache_stats?: {
+    entries: number;
+    version: number;
+  };
   ports: {
     '8080_envelope': boolean;
     '3000_orderbook': boolean;
     '5432_postgres': boolean;
   };
+  system?: {
+    memory_rss_mb?: number | null;
+    system_ram_used_mb?: number | null;
+    system_ram_total_mb?: number | null;
+    disk_free_gb?: number | null;
+    disk_used_pct?: number | null;
+    cpu_load_1m?: number | null;
+    battery_pct?: number | null;
+    battery_plugged?: boolean | null;
+    battery_temp_c?: number | null;
+  };
+  tunnel?: {
+    cloudflared_running: boolean;
+    active_type: string;
+    configured_mode: string;
+    named_tunnel_configured: boolean;
+    envelope_tunnel_url?: string | null;
+    order_tunnel_url?: string | null;
+    envelope_backoff_seconds: number;
+    order_backoff_seconds: number;
+  };
+  update_state?: {
+    updating_in_progress: boolean;
+  };
+  config?: ServerConfig;
   server_time: string;
 }
 
-export async function fetchServerStatus(): Promise<ServerStatusResponse> {
-  const res = await fetchApi(`${API_BASE}/system/server-status`);
+export async function fetchServerStatus(refresh: boolean = false): Promise<ServerStatusResponse> {
+  const qs = refresh ? '?refresh=true' : '';
+  const res = await fetchApi(`${API_BASE}/system/server-status${qs}`);
   if (!res.ok) throw new Error('Failed to fetch server status');
+  const data: ServerStatusResponse = await res.json();
+  if (data?.config) {
+    try {
+      localStorage.setItem('perf_emergency_poll_seconds', String(data.config.server_emergency_poll_seconds || 8));
+      localStorage.setItem('perf_dashboard_refresh_seconds', String(data.config.server_dashboard_refresh_seconds || 20));
+    } catch {}
+  }
+  return data;
+}
+
+export async function fetchServerConfig(): Promise<ServerConfig> {
+  const res = await fetchApi(`${API_BASE}/system/server-config`);
+  if (!res.ok) throw new Error('Failed to load server config');
   return await res.json();
+}
+
+export async function saveServerConfig(payload: Partial<ServerConfig> & { cloudflare_tunnel_token?: string }): Promise<{ success: boolean; message: string; config: ServerConfig }> {
+  const res = await fetchApi(`${API_BASE}/system/server-config`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Failed to save server configuration' }));
+    throw new Error(err.detail || 'Failed to save server configuration');
+  }
+  const data = await res.json();
+  if (data?.config) {
+    try {
+      localStorage.setItem('perf_emergency_poll_seconds', String(data.config.server_emergency_poll_seconds || 8));
+      localStorage.setItem('perf_dashboard_refresh_seconds', String(data.config.server_dashboard_refresh_seconds || 20));
+    } catch {}
+  }
+  return data;
+}
+
+export async function fetchServerLogs(source: 'update' | 'watchdog' | 'envelope' | 'restart' | 'orderbook' = 'update', lines: number = 60): Promise<{ source: string; exists: boolean; size_kb: number; lines: string[] }> {
+  const res = await fetchApi(`${API_BASE}/system/logs?source=${encodeURIComponent(source)}&lines=${lines}`);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Failed to load logs' }));
+    throw new Error(err.detail || 'Failed to load logs');
+  }
+  return await res.json();
+}
+
+export async function clearServerCache(): Promise<{ success: boolean; cleared_entries: number; message: string }> {
+  const res = await fetchApi(`${API_BASE}/system/cache-clear`, { method: 'POST' });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Failed to clear cache' }));
+    throw new Error(err.detail || 'Failed to clear cache');
+  }
+  return await res.json();
+}
+
+export async function refreshServerTunnel(): Promise<{ success: boolean; message: string }> {
+  const res = await fetchApi(`${API_BASE}/system/tunnel-refresh`, { method: 'POST' });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Failed to refresh tunnel' }));
+    throw new Error(err.detail || 'Failed to refresh tunnel');
+  }
+  return await res.json();
+}
+
+export async function fetchHealthLatency(targetBaseUrl?: string): Promise<{ ok: boolean; latencyMs: number; commit?: string; db?: string; db_type?: string }> {
+  const base = targetBaseUrl ? `${targetBaseUrl.trim().replace(/\/+$/, '')}/api` : String(API_BASE);
+  const start = performance.now();
+  const controller = new AbortController();
+  const tid = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(`${base}/health`, { signal: controller.signal, cache: 'no-store' });
+    const latencyMs = Math.round(performance.now() - start);
+    if (!res.ok) return { ok: false, latencyMs };
+    const data = await res.json().catch(() => ({}));
+    return { ok: true, latencyMs, commit: data.commit, db: data.db, db_type: data.db_type };
+  } catch {
+    return { ok: false, latencyMs: Math.round(performance.now() - start) };
+  } finally {
+    clearTimeout(tid);
+  }
 }
 
 export async function toggleAutoUpdate(enabled: boolean): Promise<{ success: boolean; auto_update_enabled: boolean; message: string }> {
@@ -544,7 +699,10 @@ export async function toggleAutoUpdate(enabled: boolean): Promise<{ success: boo
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ enabled }),
   });
-  if (!res.ok) throw new Error('Failed to toggle auto-update');
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Failed to toggle auto-update' }));
+    throw new Error(err.detail || 'Failed to toggle auto-update');
+  }
   return await res.json();
 }
 
@@ -565,7 +723,10 @@ export async function triggerServerRestart(): Promise<{ success: boolean; messag
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
   });
-  if (!res.ok) throw new Error('Failed to trigger restart');
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Failed to trigger restart' }));
+    throw new Error(err.detail || 'Failed to trigger restart');
+  }
   return await res.json();
 }
 
